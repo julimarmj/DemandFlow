@@ -9,7 +9,7 @@ import qtawesome as qta
 from PyQt6.QtWidgets import (
     QCheckBox, QDateEdit, QDateTimeEdit, QDialog, QHeaderView, QLineEdit, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QScrollArea, QWidget, QComboBox,
-    QTabWidget, QFileDialog
+    QTabWidget, QFileDialog, QAbstractItemView, QTextEdit, QPlainTextEdit,
 )
 from presentation.widgets.note_pad import NotePad
 from PyQt6.QtCore import QDate, QDateTime, QSize, Qt, QUrl, pyqtSignal
@@ -260,12 +260,60 @@ class DemandDetailDialog(QDialog):
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             return  # ignora completamente
+        if event.key() == Qt.Key.Key_Escape:
+            # Esc NUNCA fecha essa janela — só clicando no X. Se tinha algo
+            # selecionado (texto num campo, item numa lista/árvore —
+            # reportado em Apontamentos e Arquivos, mas vale pra qualquer
+            # aba), a primeira coisa que Esc faz é limpar essa seleção; sem
+            # nada selecionado, não faz nada (não repassa pro QDialog, que
+            # por padrão fecharia no Esc).
+            self._clear_focused_selection()
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def _clear_focused_selection(self) -> bool:
+        """Se o widget com foco no momento tem algo selecionado, limpa e
+        retorna True — usado pelo Esc (ver keyPressEvent). Antes, apertar Esc
+        com um item de uma lista/árvore ainda selecionado (ex.: um
+        apontamento em Apontamentos, um arquivo em Arquivos) fechava a janela
+        de detalhes inteira, em vez de só desmarcar a seleção."""
+        w = self.focusWidget()
+        if w is None:
+            return False
+        if isinstance(w, (QTextEdit, QPlainTextEdit)):
+            cursor = w.textCursor()
+            if not cursor.hasSelection():
+                return False
+            cursor.clearSelection()
+            w.setTextCursor(cursor)
+            return True
+        if isinstance(w, QLineEdit):
+            if not w.hasSelectedText():
+                return False
+            w.deselect()
+            return True
+        if isinstance(w, QAbstractItemView):
+            sel_model = w.selectionModel()
+            if sel_model is None or not sel_model.hasSelection():
+                return False
+            w.clearSelection()
+            return True
+        return False
 
     def open_worklogs_tab(self):
         idx = self._get_tab_index("Apontamentos")
         if idx >= 0:
             self.tabs.setCurrentIndex(idx)
+
+    def open_files_tab(self, reveal_file_path: str = None):
+        """Abre a aba Arquivos e, se um caminho for passado, já expande a
+        árvore até ele e seleciona (o que também já dispara o preview dele
+        sozinho) — usado ao abrir a demanda a partir de um resultado de
+        arquivo na Base de Conhecimento."""
+        self.tabs.setCurrentIndex(self.files_tab_index)
+        if reveal_file_path and hasattr(self, "_file_manager") and self._file_manager:
+            self._file_manager.reveal_path(reveal_file_path)
 
     def _disable_default_buttons(self):
         for btn in self.findChildren(QPushButton):

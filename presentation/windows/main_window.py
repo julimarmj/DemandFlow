@@ -5,7 +5,9 @@ Orquestra todas as views: Dashboard, Lista, Kanban, Calendário, Relatórios.
 import sys
 import ctypes
 import ctypes.wintypes
+import json
 from datetime import date, datetime
+from pathlib import Path
 import qtawesome as qta
 from itertools import groupby
 from PyQt6.QtWidgets import (
@@ -14,7 +16,10 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QApplication, QTextEdit,
     QDialog, QTabWidget, QCalendarWidget, QMessageBox,
 )
-from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal, QDate, QSettings
+from PyQt6.QtCore import (
+    QEvent, Qt, QTimer, pyqtSignal, QDate, QSettings, QThread,
+    QPropertyAnimation, QEasingCurve, QPoint, QRect,
+)
 from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QTextCharFormat, QPainter, QPen, QCursor, QFontMetrics
 
 from core.domain.entities import (
@@ -24,7 +29,7 @@ from core.domain.entities import Reminder
 from core.usecases.demand_usecases import DemandUseCases
 from presentation.widgets.common_widgets import (
     DemandPreviewPanel, MilestoneCalendarItem, ReminderCalendarItem, StatCard, MiniBarChart, DemandListItem, KanbanCard, BadgeLabel,
-    status_badge, priority_badge, _highlight_html, highlight_matches_in_text_edit
+    status_badge, priority_badge, _highlight_html, highlight_matches_in_text_edit, animate_splitter_panel
 )
 from core.domain.text_match import fuzzy_word_match, strip_accents
 from core.servicenow import extract_number as _servicenow_number
@@ -38,6 +43,7 @@ from presentation.dialogs.general_worklog_dialog import GeneralWorkLogDialog, Ed
 from presentation.widgets.worklog_gantt import WorklogGanttWidget
 from presentation.widgets.capacity_grid import CapacityGridWidget
 from presentation.widgets.spell_check import SpellCheckLineEdit
+from infrastructure.services.file_service import DemandFileService
 from infrastructure.services.updater import (
     UpdateChecker, UpdateDownloader, apply_update,
     save_pending_changelog, pop_pending_changelog,
@@ -59,6 +65,62 @@ def _format_date_pt(d: date, with_weekday: bool = True) -> str:
     """Formata data em português, sem depender do locale do sistema operacional."""
     base = f"{d.day} de {_MONTHS_PT[d.month - 1]} de {d.year}"
     return f"{_WEEKDAYS_PT[d.weekday()]}, {base}" if with_weekday else base
+
+
+# Busca de arquivo na Base de Conhecimento: nº mínimo de caracteres antes de
+# vasculhar disco (1 letra bateria em quase tudo, sem ganho nenhum) e teto de
+# resultados (buscas muito genéricas não podem deixar a lista gigante).
+_KB_FILE_SEARCH_MIN_CHARS = 2
+_KB_FILE_MATCH_CAP = 30
+
+
+class _KBFileSearchWorker(QThread):
+    """Procura, por nome, arquivos dentro das pastas das demandas concluídas
+    — roda FORA da thread da UI porque é um rglob() por demanda (disco de
+    verdade, OneDrive por trás) e isso só tende a ficar mais lento conforme
+    o número de demandas concluídas cresce; sem isso a busca ia travar a
+    tela a cada tecla digitada.
+
+    Não usa DemandFileService.search_files/QFileIconProvider aqui de
+    propósito — construir QIcon fora da thread principal do Qt não é seguro.
+    Só devolve dados simples (str/int); o ícone (emoji, via ICON_MAP) é
+    resolvido depois, na thread principal, ao montar a linha."""
+
+    finished_search = pyqtSignal(str, list)  # query, [(demand_id, nome_arquivo, caminho), ...]
+
+    def __init__(self, query: str, demands: list, file_service):
+        super().__init__()  # sem parent — mesmo motivo dos outros workers desse app (ver file_preview.py)
+        self._query = query
+        self._demands = demands  # [(id, title), ...]
+        self._fs = file_service
+
+    def run(self):
+        q = self._query.lower()
+        results = []
+        for demand_id, _title in self._demands:
+            try:
+                # _scan_demand_root_once (não find_demand_root): essa versão
+                # não tem o retry de ~0,6s pra soluço de sincronização — numa
+                # busca em massa como essa, cada demanda SEM pasta pagaria
+                # esse retry à toa, e isso se multiplica pelo número de
+                # demandas concluídas (era a causa real da busca ficando
+                # lenta, não o tamanho dos arquivos em si).
+                root = self._fs._scan_demand_root_once(demand_id)  # None se a demanda nunca teve pasta — não cria nada
+                if root is None:
+                    continue
+                for p in root.rglob("*"):
+                    if not p.is_file():
+                        continue
+                    if DemandFileService._is_hidden(p):
+                        continue
+                    if q in p.name.lower():
+                        results.append((demand_id, p.name, str(p)))
+                        if len(results) >= _KB_FILE_MATCH_CAP:
+                            self.finished_search.emit(self._query, results)
+                            return
+            except OSError:
+                continue
+        self.finished_search.emit(self._query, results)
 
 
 class _SnapOverlay(QWidget):
@@ -95,6 +157,8 @@ class _DemandFrame(QFrame):
         self._maximized    = False
         self._pre_max      = None       # (x, y, w, h) antes de maximizar
         self._original_geom = None      # (x, y, w, h) na primeira exibição
+        self._pre_minimize_geom = None  # QRect antes de minimizar (ver MainWindow._on_frame_minimized)
+        self._geom_anim    = None       # QPropertyAnimation de geometria em andamento, se algum
         self._snap_rect    = None       # snap target durante arraste
         self._snap_overlay = None       # _SnapOverlay lazy-criado
         self._cursor_override = False   # se há um override cursor global ativo
@@ -177,10 +241,39 @@ class _DemandFrame(QFrame):
         dlg.finished.connect(lambda _: self.close())
 
     # ── Maximizar / restaurar ─────────────────────────────────────────────
+
+    _GEOM_ANIM_MS = 200
+
+    def _animate_geometry_to(self, target: QRect, duration: int = None, on_finished=None):
+        """Anima a mudança de geometria (posição + tamanho ao mesmo tempo)
+        em vez de aplicar na hora — usado por maximizar/restaurar/minimizar
+        pra dar a sensação de "encolher"/"crescer" em vez de trocar de
+        tamanho instantaneamente. SEM DeleteWhenStopped de propósito: mesmo
+        motivo do arraste de pílula (ver MainWindow) — se o Qt destruísse o
+        objeto sozinho ao terminar, mas ainda houvesse uma referência Python
+        viva por aí, um .stop() nela depois bateria num objeto já apagado."""
+        old = self._geom_anim
+        if old is not None:
+            old.stop()
+        anim = QPropertyAnimation(self, b"geometry")
+        anim.setDuration(duration if duration is not None else self._GEOM_ANIM_MS)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self.geometry())
+        anim.setEndValue(target)
+
+        def _cleanup():
+            if self._geom_anim is anim:
+                self._geom_anim = None
+
+        anim.finished.connect(_cleanup)
+        if on_finished:
+            anim.finished.connect(on_finished)
+        self._geom_anim = anim
+        anim.start()
+
     def _toggle_maximize(self):
         if self._maximized:
-            if self._pre_max:
-                self.setGeometry(*self._pre_max)
+            target = QRect(*self._pre_max) if self._pre_max else self.geometry()
             self._maximized = False
             self._max_btn.setIcon(qta.icon("fa6s.expand", color="#94A3B8"))
             self._max_btn.setToolTip("Maximizar")
@@ -189,17 +282,20 @@ class _DemandFrame(QFrame):
             self._pre_max = (g.x(), g.y(), g.width(), g.height())
             if self.parent():
                 r = self.parent().rect()
-                self.setGeometry(r.x(), r.y(), r.width(), r.height())
+                target = QRect(r.x(), r.y(), r.width(), r.height())
+            else:
+                target = self.geometry()
             self._maximized = True
             self._max_btn.setIcon(qta.icon("fa6s.compress", color="#94A3B8"))
             self._max_btn.setToolTip("Restaurar")
+        self._animate_geometry_to(target)
 
     def _restore_original(self):
         if self._original_geom:
-            self.setGeometry(*self._original_geom)
             self._maximized = False
             self._max_btn.setIcon(qta.icon("fa6s.expand", color="#94A3B8"))
             self._max_btn.setToolTip("Maximizar")
+            self._animate_geometry_to(QRect(*self._original_geom))
 
     def _titlebar_double_click(self):
         """Duplo-clique na barra: expande se estiver no tamanho normal; se já
@@ -437,6 +533,17 @@ class MainWindow(QMainWindow):
         self._assistant_dialog = None
         self._detail_windows: dict[int, _DemandFrame] = {}   # demand_id -> floating frame
         self._demand_pills:   dict[int, QFrame] = {}   # demand_id -> pill frame
+        # Arrastar pílula pra reordenar, com animação (ver _add_demand_pill e
+        # o bloco "Arrastar pílula" mais abaixo)
+        self._pill_drag_id       = None    # demand_id sendo arrastado, ou None
+        self._pill_drag_start    = None    # QPoint global de onde o clique começou
+        self._pill_dragging      = False   # já passou do limiar e virou arraste de verdade
+        self._pill_drag_offset_x = 0       # onde dentro da pílula o clique pegou (mantém ao seguir o cursor)
+        self._pill_siblings_order: list[int] = []  # ordem das OUTRAS pílulas, capturada no início do arraste
+        self._pill_sibling_x: dict[int, int] = {}  # posição x "oficial" de cada vizinha (ver _update_pill_drag)
+        self._pill_last_gap_index = None   # posição onde a pílula arrastada "encaixaria" agora
+        self._pill_slide_anims: dict[int, QPropertyAnimation] = {}  # demand_id -> animação em andamento
+        self._pill_container_frozen_size = None  # tamanho do container congelado durante o arraste
         self._gantt_zoom = 1.0                 # multiplicador de pixels-por-hora no Gantt
         self._gantt_pinned: set[int] = set()   # demandas fixadas no Gantt sem apontamentos ainda
         self._missing_hours_checked_date = None   # último dia em que já avisamos sobre horas faltantes
@@ -468,6 +575,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(900, self._maybe_check_missing_hours)
         QTimer.singleShot(3000, self._start_update_check)
         QTimer.singleShot(600, self._maybe_show_whats_new)
+        QTimer.singleShot(500, self._restore_open_demands)
 
     # ── UI Build ──────────────────────────────────────────────────────────────
 
@@ -1061,7 +1169,250 @@ class MainWindow(QMainWindow):
             if child is None:
                 self._hide_preview()
 
+        pill_demand_id = obj.property("pill_demand_id")
+        if pill_demand_id is not None and self._handle_pill_drag_event(obj, int(pill_demand_id), event):
+            return True
+
         return super().eventFilter(obj, event)
+
+    # ── Arrastar pílula pra reordenar, com animação ─────────────────────────
+    # Ideia: no início do arraste, TODAS as pílulas saem do QHBoxLayout (viram
+    # widgets "soltos", só posicionados manualmente por .move()) — assim dá
+    # pra mover a pílula arrastada grudada no cursor E animar as outras
+    # deslizando pro novo lugar ao mesmo tempo, sem o layout brigando pra
+    # colocar tudo de volta no lugar antigo a cada frame. No fim (soltar o
+    # mouse), tudo volta pro layout normal, já na ordem nova.
+
+    _PILL_DRAG_THRESHOLD = 8   # px — abaixo disso ainda conta como clique, não arraste
+    _PILL_SLIDE_MS = 150       # duração da animação de deslizar/encaixar
+
+    def _handle_pill_drag_event(self, btn, demand_id: int, event) -> bool:
+        """True = evento consumido aqui (o QPushButton não processa). False =
+        deixa passar pro botão tratar normalmente (clique de restaurar)."""
+        et = event.type()
+
+        if et == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            self._pill_drag_id    = demand_id
+            self._pill_drag_start = event.globalPosition().toPoint()
+            self._pill_dragging   = False
+            return False  # deixa o QPushButton "armar" o clique normalmente
+
+        if et == QEvent.Type.MouseMove:
+            if self._pill_drag_id != demand_id or self._pill_drag_start is None:
+                return False
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                return False
+            gp = event.globalPosition().toPoint()
+            if not self._pill_dragging:
+                if (gp - self._pill_drag_start).manhattanLength() < self._PILL_DRAG_THRESHOLD:
+                    return False
+                self._pill_dragging = True
+                btn.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._start_pill_drag(demand_id)
+            self._update_pill_drag(demand_id, gp)
+            return True  # consome — sem isso o botão entra num estado visual estranho durante o arraste
+
+        if et == QEvent.Type.MouseButtonRelease:
+            if self._pill_drag_id != demand_id:
+                return False
+            was_dragging = self._pill_dragging
+            self._pill_drag_id    = None
+            self._pill_drag_start = None
+            self._pill_dragging   = False
+            btn.unsetCursor()
+            if was_dragging:
+                self._finish_pill_drag(demand_id)
+                # Foi arraste de verdade: consome, pra não virar "clique" e
+                # abrir a demanda sem querer só por ter soltado o mouse.
+                return True
+            return False
+
+        return False
+
+    def _pill_slot_positions(self, order_ids: list[int]) -> dict[int, int]:
+        """X (local, dentro do container de pílulas) de cada uma se
+        estivessem lado a lado nessa ordem — respeita a largura real de cada
+        pílula (não são todas do mesmo tamanho) e o espaçamento do layout."""
+        spacing = self._demand_pills_layout.spacing()
+        x = 0
+        result = {}
+        for did in order_ids:
+            result[did] = x
+            wrap = self._demand_pills.get(did)
+            x += (wrap.width() if wrap else 0) + spacing
+        return result
+
+    def _start_pill_drag(self, demand_id: int):
+        layout = self._demand_pills_layout
+        container = layout.parentWidget()
+        wrap = self._demand_pills.get(demand_id)
+        if container is None or wrap is None:
+            return
+
+        order_ids = []
+        for i in range(layout.count()):
+            w = layout.itemAt(i).widget()
+            if w is not None:
+                try:
+                    order_ids.append(int(w.objectName().split("_")[1]))
+                except (IndexError, ValueError):
+                    pass
+
+        # Congela o tamanho do container enquanto os itens saem do layout —
+        # senão ele "encolhe" (sizeHint some com os itens) e o resto da barra
+        # de título se mexe durante o arraste.
+        self._pill_container_frozen_size = container.size()
+        container.setFixedSize(self._pill_container_frozen_size)
+
+        self._pill_drag_offset_x = wrap.mapFromGlobal(self._pill_drag_start).x()
+
+        for did in order_ids:
+            w = self._demand_pills.get(did)
+            if w is not None:
+                layout.removeWidget(w)  # só desliga do layout — continua visível, no mesmo lugar
+
+        wrap.raise_()
+        self._pill_siblings_order = [did for did in order_ids if did != demand_id]
+        # Posição real ATUAL de cada vizinha — não "coladas a partir do
+        # zero": se a arrastada não era a primeira pílula, as que vinham
+        # antes dela continuam exatamente onde estavam, e tratar todo mundo
+        # como se começasse em x=0 desalinhava a referência usada pra saber
+        # onde o cursor está (visto na prática: arrastar a 1ª pílula pro
+        # meio da fileira fazia ela parar no fim, errado).
+        self._pill_sibling_x = {
+            did: self._demand_pills[did].x()
+            for did in self._pill_siblings_order
+            if did in self._demand_pills
+        }
+        self._pill_last_gap_index = None
+
+    def _update_pill_drag(self, demand_id: int, global_pos):
+        wrap = self._demand_pills.get(demand_id)
+        layout = self._demand_pills_layout
+        container = layout.parentWidget()
+        if wrap is None or container is None:
+            return
+
+        raw_x = container.mapFromGlobal(global_pos).x() - self._pill_drag_offset_x
+        visual_x = max(0, min(raw_x, max(0, container.width() - wrap.width())))
+        wrap.move(visual_x, wrap.y())  # a pílula arrastada segue o cursor direto, sem animação
+
+        siblings = self._pill_siblings_order
+        # drag_center usa raw_x (SEM o clamp visual) — se usasse visual_x,
+        # uma pílula mais larga que a primeira da lista jamais conseguiria
+        # "ganhar" a posição 0: seu centro mínimo possível (preso em x=0)
+        # já seria maior que o centro da vizinha mais estreita, então
+        # arrastar até a borda nunca bastava. Sem o clamp aqui, arrastar o
+        # cursor além da borda (comportamento normal — o mouse pode sair da
+        # área visível da barra de pílulas) continua contando corretamente.
+        drag_center = raw_x + wrap.width() / 2
+        gap_index = len(siblings)
+        for i, did in enumerate(siblings):
+            sib = self._demand_pills.get(did)
+            if sib is None:
+                continue
+            # self._pill_sibling_x (posição "oficial" atual — ver
+            # _start_pill_drag/abaixo), NÃO uma posição recalculada "coladas
+            # a partir do zero": se a arrastada não era a primeira pílula, as
+            # vizinhas antes dela têm posição real bem diferente de "começar
+            # em x=0", e comparar contra a posição errada mandava a pílula
+            # pro lugar errado ao soltar (testado com 4 pílulas).
+            sib_x = self._pill_sibling_x.get(did, sib.x())
+            # <=, não < : se a pílula arrastada tem largura parecida com a
+            # de um vizinho e o centro empata exatamente (ex.: arrastada até
+            # a borda esquerda, mesma largura do primeiro item), precisa
+            # contar como "já passou" — com < estrito ela ficava presa uma
+            # posição atrás de onde devia.
+            if drag_center <= sib_x + sib.width() / 2:
+                gap_index = i
+                break
+
+        if gap_index == self._pill_last_gap_index:
+            return
+        self._pill_last_gap_index = gap_index
+
+        virtual_order = siblings[:gap_index] + [demand_id] + siblings[gap_index:]
+        targets = self._pill_slot_positions(virtual_order)
+        for did in siblings:
+            self._pill_sibling_x[did] = targets[did]  # posição "oficial" nova, mesmo antes da animação terminar
+            self._animate_pill_to(did, targets[did])
+
+    def _make_pill_animation(self, demand_id: int, widget, end_x: int) -> QPropertyAnimation:
+        """Cria a animação e a guarda em _pill_slide_anims — SEM
+        DeleteWhenStopped: o Qt destruiria o objeto C++ sozinho assim que ela
+        terminasse naturalmente, mas a referência Python continuaria no
+        dicionário até a próxima troca de alvo, e um .stop() nela nesse meio
+        tempo bateria num objeto já deletado — dentro de um event filter,
+        isso derruba o processo direto, sem exceção Python pra capturar
+        (visto na prática). A referência aqui é só Python-gerenciada: o
+        `finished` abaixo tira do dicionário quando termina sozinha."""
+        old = self._pill_slide_anims.pop(demand_id, None)
+        if old is not None:
+            old.stop()
+        anim = QPropertyAnimation(widget, b"pos")
+        anim.setDuration(self._PILL_SLIDE_MS)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(widget.pos())
+        anim.setEndValue(QPoint(end_x, widget.y()))
+        anim.finished.connect(
+            lambda did=demand_id, a=anim: (
+                self._pill_slide_anims.pop(did, None)
+                if self._pill_slide_anims.get(did) is a else None
+            )
+        )
+        self._pill_slide_anims[demand_id] = anim
+        return anim
+
+    def _animate_pill_to(self, demand_id: int, target_x: int):
+        widget = self._demand_pills.get(demand_id)
+        if widget is None or widget.x() == target_x:
+            return
+        anim = self._make_pill_animation(demand_id, widget, target_x)
+        anim.start()
+
+    def _finish_pill_drag(self, demand_id: int):
+        layout = self._demand_pills_layout
+        container = layout.parentWidget()
+        wrap = self._demand_pills.get(demand_id)
+        siblings = self._pill_siblings_order
+        gap_index = self._pill_last_gap_index if self._pill_last_gap_index is not None else len(siblings)
+        final_order = siblings[:gap_index] + [demand_id] + siblings[gap_index:]
+        targets = self._pill_slot_positions(final_order)
+
+        # As outras pílulas já devem estar quase no lugar (animação do
+        # último _update_pill_drag) — corta pro valor final direto, sem
+        # esperar, só a arrastada ganha uma animação de "encaixar" (ela
+        # estava seguindo o cursor solta, não animada).
+        for did in siblings:
+            w = self._demand_pills.get(did)
+            if w is None:
+                continue
+            anim = self._pill_slide_anims.pop(did, None)
+            if anim is not None:
+                anim.stop()
+            w.move(targets[did], w.y())
+
+        def _return_to_layout():
+            for did in final_order:
+                w = self._demand_pills.get(did)
+                if w is not None:
+                    layout.addWidget(w)
+            if container is not None:
+                container.setMinimumSize(0, 0)
+                container.setMaximumSize(16777215, 16777215)
+            self._pill_container_frozen_size = None
+            self._pill_siblings_order = []
+            self._pill_sibling_x = {}
+            self._pill_last_gap_index = None
+
+        if wrap is not None:
+            anim = self._make_pill_animation(demand_id, wrap, targets[demand_id])
+            anim.finished.connect(_return_to_layout)
+            anim.start()
+        else:
+            _return_to_layout()
 
     def _refresh_demands(self):
         # Collect filters
@@ -1169,21 +1520,40 @@ class MainWindow(QMainWindow):
         full = self._uc.get(demand.id)
         if not full:
             return
+        if self._preview_panel.isVisible():
+            self._preview_panel.set_demand(full, self._fs)
+            return
+
+        # Começa com 0 de largura e deixa a animação "abrir" — sem isso o
+        # setSizes([..., 340]) direto faz o painel aparecer com o tamanho
+        # final de uma vez, sem efeito nenhum de deslizar.
+        total = self.demands_splitter.width()
+        self.demands_splitter.setSizes([total, 0])
+        self._preview_panel.setVisible(True)
+
+        # Só começa a animar depois que o conteúdo (inclusive a parte pesada,
+        # a árvore de arquivos) termina de montar — ver DemandPreviewPanel.
+        # content_ready. Sem esperar isso, aquela montagem competia com os
+        # primeiros quadros da animação e ela saía "pulando" direto pra
+        # quase o final, em vez de deslizar suave (medido na prática).
+        def _start_anim():
+            try:
+                self._preview_panel.content_ready.disconnect(_start_anim)
+            except TypeError:
+                pass
+            animate_splitter_panel(self.demands_splitter, 1, 340)
+
+        self._preview_panel.content_ready.connect(_start_anim)
         self._preview_panel.set_demand(full, self._fs)
-        if not self._preview_panel.isVisible():
-            self._preview_panel.setVisible(True)
-            # Só força o tamanho na primeira vez que abre
-            total = self.demands_splitter.width()
-            self.demands_splitter.setSizes([total - 340, 340])
 
     def _hide_preview(self):
         if not self._preview_panel.isVisible():
             return
 
-        self._preview_panel.setVisible(False)
+        def _finish():
+            self._preview_panel.setVisible(False)
 
-        total = self.demands_splitter.width()
-        self.demands_splitter.setSizes([total, 0])
+        animate_splitter_panel(self.demands_splitter, 1, 0, on_finished=_finish)
 
     # ── Kanban View ────────────────────────────────────────────────────────────
 
@@ -2078,7 +2448,8 @@ class MainWindow(QMainWindow):
         self._kb_search = QLineEdit()
         self._kb_search.setPlaceholderText("Buscar na base de conhecimento...")
         self._kb_search.setFixedHeight(36)
-        self._kb_search.textChanged.connect(lambda: self._refresh_knowledge())
+        self._kb_search.setFixedWidth(280)  # mesmo padrão do "Buscar demandas..." (search_input)
+        self._kb_search.textChanged.connect(self._on_kb_search_changed)
         outer_v.addWidget(self._kb_search)
 
         # Two-panel splitter
@@ -2121,14 +2492,61 @@ class MainWindow(QMainWindow):
 
         self._kb_selected_id = None
         self._kb_content = None  # current content widget in right panel
+
+        # Busca de arquivo (ver _KBFileSearchWorker) — separada do texto de
+        # demanda/notas/tags porque mexe em disco, então roda em thread de
+        # fundo com debounce (só dispara quando o usuário para de digitar
+        # por um instante), não a cada tecla.
+        self._kb_file_matches: list = []       # [(demand_id, nome, caminho), ...] da query ATUAL
+        self._kb_file_matches_query = ""       # query a que _kb_file_matches corresponde
+        self._kb_file_search_workers: list = []  # mesma razão de _office_workers em file_preview.py:
+                                                   # nunca descartar um worker enquanto ele ainda roda
+        self._kb_file_search_timer = QTimer(self)
+        self._kb_file_search_timer.setSingleShot(True)
+        self._kb_file_search_timer.setInterval(350)
+        self._kb_file_search_timer.timeout.connect(self._start_kb_file_search)
         return outer
+
+    def _on_kb_search_changed(self):
+        q = self._kb_search.text().strip()
+        if len(q) < _KB_FILE_SEARCH_MIN_CHARS and self._kb_file_matches:
+            self._kb_file_matches = []
+            self._kb_file_matches_query = ""
+        self._refresh_knowledge()
+        if len(q) >= _KB_FILE_SEARCH_MIN_CHARS:
+            self._kb_file_search_timer.start()  # reinicia o debounce a cada tecla
+        else:
+            self._kb_file_search_timer.stop()
+
+    def _start_kb_file_search(self):
+        q = self._kb_search.text().strip()
+        if len(q) < _KB_FILE_SEARCH_MIN_CHARS or self._fs is None:
+            return
+        demands = [(d.id, d.title) for d in self._uc.list_all() if d.status == Status.CONCLUIDA]
+        if not demands:
+            return
+        worker = _KBFileSearchWorker(q, demands, self._fs)
+        worker.finished_search.connect(self._on_kb_file_search_done)
+        self._kb_file_search_workers.append(worker)
+        worker.finished.connect(lambda w=worker: self._kb_file_search_workers.remove(w)
+                                 if w in self._kb_file_search_workers else None)
+        worker.start()
+
+    def _on_kb_file_search_done(self, query: str, results: list):
+        if query != self._kb_search.text().strip():
+            return  # usuário já mudou a busca enquanto procurava — descarta resultado velho
+        self._kb_file_matches = results
+        self._kb_file_matches_query = query
+        self._refresh_knowledge()
 
     def _refresh_knowledge(self):
         dark = self._dark
         search_text = self._kb_search.text().strip()
         q = search_text.lower()
 
-        articles = [d for d in self._uc.list_all() if d.status == Status.CONCLUIDA]
+        all_completed = [d for d in self._uc.list_all() if d.status == Status.CONCLUIDA]
+        demand_by_id = {d.id: d for d in all_completed}
+        articles = all_completed
         if q:
             # Tolerância a erro de digitação só como fallback (busca exata
             # primeiro, mesma lógica/limites da busca de Demandas).
@@ -2149,19 +2567,76 @@ class MainWindow(QMainWindow):
             articles = [d for d in articles if _matches(d)]
         articles.sort(key=lambda d: (d.category, d.title))
 
+        # Resultados de arquivo só valem se forem da busca ATUAL — enquanto o
+        # worker de fundo ainda não respondeu pra essa query, não mostra
+        # resultado velho de outra busca.
+        file_matches = self._kb_file_matches if self._kb_file_matches_query == search_text else []
+        # Uma demanda pode ter sido excluída/mudado de status entre a busca
+        # (thread de fundo) e agora — descarta silenciosamente o que não bate mais.
+        file_matches = [(did, name, path) for did, name, path in file_matches if did in demand_by_id]
+
         # Clear left list
         while self._kb_list_layout.count():
             item = self._kb_list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        if not articles:
+        if not articles and not file_matches:
             empty = QLabel("Nenhuma demanda concluída encontrada.")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet(f"color: {'#64748B' if dark else '#9CA3AF'}; font-size: 13px; padding: 40px;")
             self._kb_list_layout.addWidget(empty)
             self._kb_list_layout.addStretch()
             self._kb_show_placeholder()
+            return
+
+        active_bg = "#1E3A5F" if dark else "#DBEAFE"
+        active_fg = "#60A5FA" if dark else "#1D4ED8"
+        normal_fg = "#CBD5E1" if dark else "#334155"
+        hover_bg  = "#1E293B" if dark else "#F1F5F9"
+        muted_fg  = "#64748B" if dark else "#94A3B8"
+
+        # Seção de arquivos encontrados (nome bate com a busca) — vem antes
+        # da lista de demandas: é o caso de uso específico de "lembro que fiz
+        # um documento assim, onde ele está?".
+        if file_matches:
+            files_lbl = QLabel("  ARQUIVOS")
+            files_lbl.setStyleSheet(
+                f"color: {'#3B82F6' if dark else '#2563EB'}; font-size: 10px;"
+                " font-weight: 700; padding: 8px 4px 3px; letter-spacing: 1px;"
+            )
+            self._kb_list_layout.addWidget(files_lbl)
+
+            for demand_id, filename, file_path in file_matches:
+                demand = demand_by_id[demand_id]
+                icon_char = DemandFileService.ICON_MAP.get(Path(filename).suffix.lower(), "📄")
+                item_frame = QFrame()
+                item_frame.setCursor(Qt.CursorShape.PointingHandCursor)
+                item_frame.setStyleSheet(
+                    "QFrame { background: transparent; border-radius: 6px; }"
+                    f"QFrame:hover {{ background: {hover_bg}; }}"
+                )
+                il = QVBoxLayout(item_frame)
+                il.setContentsMargins(8, 5, 8, 5)
+                il.setSpacing(1)
+                name_lbl = QLabel(f"{icon_char} " + _highlight_html(filename, search_text, dark))
+                name_lbl.setWordWrap(True)
+                name_lbl.setStyleSheet(f"color: {normal_fg}; font-size: 13px; background: transparent;")
+                il.addWidget(name_lbl)
+                sub_lbl = QLabel(f"em: {demand.title}")
+                sub_lbl.setWordWrap(True)
+                sub_lbl.setStyleSheet(f"color: {muted_fg}; font-size: 11px; background: transparent;")
+                il.addWidget(sub_lbl)
+                item_frame.mousePressEvent = lambda _, demand=demand: self._kb_select_demand(demand)
+                item_frame.mouseDoubleClickEvent = (
+                    lambda _, demand=demand, fp=file_path: self._open_demand_detail(demand, reveal_file_path=fp)
+                )
+                self._kb_list_layout.addWidget(item_frame)
+
+        if not articles:
+            self._kb_list_layout.addStretch()
+            first_file_demand = demand_by_id[file_matches[0][0]]
+            self._kb_select_demand(first_file_demand)
             return
 
         # Group by category
@@ -2174,11 +2649,6 @@ class MainWindow(QMainWindow):
                 " font-weight: 700; padding: 8px 4px 3px; letter-spacing: 1px;"
             )
             self._kb_list_layout.addWidget(cat_lbl)
-
-            active_bg = "#1E3A5F" if dark else "#DBEAFE"
-            active_fg = "#60A5FA" if dark else "#1D4ED8"
-            normal_fg = "#CBD5E1" if dark else "#334155"
-            hover_bg  = "#1E293B" if dark else "#F1F5F9"
 
             for d in cat_items:
                 selected = d.id == self._kb_selected_id
@@ -2434,12 +2904,37 @@ class MainWindow(QMainWindow):
             self._refresh_view()
             self.statusBar().showMessage("Demanda criada com sucesso!", 3000)
 
-    def _open_demand_detail(self, demand: Demand, open_worklogs: bool = False):
+    def _restore_open_demands(self):
+        """Reabre as demandas que estavam abertas (janela flutuante ou
+        minimizada em pílula) da última vez que o app foi fechado — ver
+        closeEvent, que grava a lista. Reabre já minimizada (em pílula),
+        não como janela flutuante ocupando a tela — quem quiser vê-la de
+        novo clica na pílula pra restaurar."""
+        _s = QSettings("DemandFlow", "DemandFlow")
+        raw = _s.value("open_demands", "", type=str)
+        if not raw:
+            return
+        try:
+            ids = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return
+        for demand_id in ids:
+            try:
+                demand = self._uc.get(int(demand_id))
+            except (TypeError, ValueError):
+                continue
+            if demand:
+                self._open_demand_detail(demand, start_minimized=True)
+
+    def _open_demand_detail(self, demand: Demand, open_worklogs: bool = False, reveal_file_path: str = None,
+                             start_minimized: bool = False):
         if demand.id in self._detail_windows:
             try:
                 self._restore_demand_window(demand.id)
                 if open_worklogs:
                     self._detail_windows[demand.id]._dlg.open_worklogs_tab()
+                elif reveal_file_path:
+                    self._detail_windows[demand.id]._dlg.open_files_tab(reveal_file_path)
                 return
             except RuntimeError:
                 del self._detail_windows[demand.id]
@@ -2459,6 +2954,8 @@ class MainWindow(QMainWindow):
 
         if open_worklogs:
             dlg.open_worklogs_tab()
+        elif reveal_file_path:
+            dlg.open_files_tab(reveal_file_path)
 
         n   = len(self._detail_windows)
         w, h = 960, 700
@@ -2473,10 +2970,19 @@ class MainWindow(QMainWindow):
         frame.resize(w, h)
         frame.move(x, y)
         frame._original_geom = (x, y, w, h)
-        frame.show()
-        frame.raise_()
-
         self._detail_windows[demand.id] = frame
+
+        if start_minimized:
+            # Usado ao restaurar demandas que já estavam minimizadas quando
+            # o app foi fechado (ver _restore_open_demands) — a janela nunca
+            # chega a aparecer, vai direto pra pílula. Sem isso, dava pra ver
+            # a janela inteira abrir e só depois encolher, mesmo ela nunca
+            # tendo sido de fato "aberta" pelo usuário nessa sessão.
+            frame._pre_minimize_geom = frame.geometry()
+            self._add_demand_pill(demand.id, frame._title)
+        else:
+            frame.show()
+            frame.raise_()
 
     def _on_frame_closed(self, demand_id: int):
         self._detail_windows.pop(demand_id, None)
@@ -2484,9 +2990,44 @@ class MainWindow(QMainWindow):
 
     def _on_frame_minimized(self, demand_id: int):
         frame = self._detail_windows.get(demand_id)
-        if frame:
+        if not frame:
+            return
+        # Cria a pílula JÁ (antes de esconder a janela) pra saber exatamente
+        # onde ela vai ficar na tela — a janela encolhe animada até esse
+        # ponto, e só desaparece quando a animação termina, dando a sensação
+        # de "descer pra pílula" em vez de simplesmente sumir.
+        self._add_demand_pill(demand_id, frame._title)
+        # A pílula acabou de entrar no layout — sua posição/tamanho ainda não
+        # foram recalculados nesse instante (Qt só processa o pedido de
+        # relayout de verdade no próximo passo do loop de eventos; nem
+        # layout.activate() sozinho resolve, é a hierarquia INTEIRA até a
+        # barra de título que precisa assentar). Sem isso, a animação mirava
+        # numa posição antiga/errada — confirmado comparando a posição antes
+        # e depois desse processEvents() com uma segunda pílula já existente.
+        QApplication.processEvents()
+        pill = self._demand_pills.get(demand_id)
+        parent = frame.parentWidget()
+        if pill is None or parent is None:
             frame.hide()
-            self._add_demand_pill(demand_id, frame._title)
+            return
+
+        target_local = parent.mapFromGlobal(pill.mapToGlobal(QPoint(0, 0)))
+        target_rect = QRect(target_local, pill.size())
+        frame._pre_minimize_geom = frame.geometry()
+
+        def _after_shrink():
+            try:
+                frame.hide()
+                # Restaura a geometria "de verdade" em silêncio (já
+                # escondida, sem efeito visual) — senão, ao restaurar depois,
+                # a animação de crescer partiria do tamanho minúsculo da
+                # pílula achando que esse É o tamanho normal da janela.
+                if frame._pre_minimize_geom is not None:
+                    frame.setGeometry(frame._pre_minimize_geom)
+            except RuntimeError:
+                pass  # a janela foi fechada/destruída no meio da animação
+
+        frame._animate_geometry_to(target_rect, duration=180, on_finished=_after_shrink)
 
     def _add_demand_pill(self, demand_id: int, title: str):
         if demand_id in self._demand_pills:
@@ -2545,6 +3086,12 @@ class MainWindow(QMainWindow):
             f" border: none; padding: 2px 6px; font-size: 12px; }}"
         )
         restore_btn.clicked.connect(lambda: self._restore_demand_window(demand_id))
+        # restore_btn ocupa quase a pílula inteira (stretch=1) — é nele que o
+        # clique/arraste de verdade acontece. Property + eventFilter (não
+        # lambda) pra poder diferenciar "clique" (restaura) de "pressionou e
+        # arrastou" (reordena) ANTES do QPushButton decidir se foi clique.
+        restore_btn.setProperty("pill_demand_id", demand_id)
+        restore_btn.installEventFilter(self)
         hl.addWidget(restore_btn, 1)
 
         close_btn = QPushButton()
@@ -2582,9 +3129,20 @@ class MainWindow(QMainWindow):
         if not frame:
             return
         try:
+            pill = self._demand_pills.get(demand_id)
+            parent = frame.parentWidget()
+            target_geom = frame._pre_minimize_geom or frame.geometry()
+            if pill is not None and parent is not None:
+                # Começa exatamente do tamanho/posição da pílula (mesmo
+                # ponto de partida do encolher, ao contrário) — sem isso
+                # ficaria um "pulo" visível entre onde a pílula estava e
+                # onde a janela aparece antes de crescer.
+                start_local = parent.mapFromGlobal(pill.mapToGlobal(QPoint(0, 0)))
+                frame.setGeometry(QRect(start_local, pill.size()))
+            self._remove_demand_pill(demand_id)
             frame.show()
             frame.raise_()
-            self._remove_demand_pill(demand_id)
+            frame._animate_geometry_to(target_geom, duration=180)
         except RuntimeError:
             self._detail_windows.pop(demand_id, None)
             self._remove_demand_pill(demand_id)
@@ -2909,4 +3467,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         _s = QSettings("DemandFlow", "DemandFlow")
         _s.setValue("window_geometry", self.saveGeometry())
+        # Demandas abertas (janela flutuante OU minimizada em pílula — as
+        # duas continuam em _detail_windows, só a minimizada fica escondida)
+        # na próxima abertura do app. JSON em vez de gravar a lista direto
+        # no QSettings: evita depender de como o backend (registro do
+        # Windows) serializa/desserializa listas de int.
+        _s.setValue("open_demands", json.dumps(list(self._detail_windows.keys())))
         event.accept()

@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QProgressBar, QScrollArea, QWidget, QLabel, QFrame, QHBoxLayout, QVBoxLayout,
     QPushButton, QSizePolicy, QGraphicsDropShadowEffect, QLineEdit, QApplication
 )
-from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal, QPoint, QUrl
+from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal, QPoint, QUrl, QVariantAnimation, QEasingCurve
 from PyQt6.QtGui import (
     QColor, QFont, QPainter, QPen, QBrush, QTextCursor, QTextCharFormat, QBitmap,
     QDesktopServices,
@@ -20,6 +20,68 @@ from core.domain.entities import Demand, Status, Priority
 from core.domain.text_match import find_fuzzy_match_span, accent_insensitive_pattern
 from core.servicenow import extract_number as _servicenow_number, demand_url as _servicenow_url
 from presentation.widgets.spell_check import SpellCheckTextEdit
+
+
+def animate_splitter_panel(splitter, panel_index: int, target_width: int, duration: int = 200, on_finished=None):
+    """Anima suavemente o tamanho de UM painel dentro de um QSplitter — pra
+    abrir/fechar um painel de preview "deslizando" em vez de aparecer/sumir
+    na hora (mesma ideia das outras animações do app: minimizar/restaurar
+    janela de demanda, arrastar pílula). QSplitter não tem uma propriedade
+    de tamanho animável nativa do Qt, então isso interpola manualmente via
+    QVariantAnimation, chamando setSizes() a cada passo.
+
+    (Uma versão com QTimer + relógio próprios em vez de QVariantAnimation
+    foi tentada — evitaria um efeito de "pulo" no primeiro quadro visto em
+    alguns casos — mas causou um crash nativo real, reproduzido de forma
+    consistente, quando chamada bem aninhada dentro de uma cadeia de
+    sinal/slot no contexto completo do app. QVariantAnimation, mesmo com
+    essa imperfeição ocasional, nunca crashou em nenhum teste — prudência
+    acima de suavidade perfeita.)
+
+    Guarda a animação num atributo do próprio splitter (não num dicionário
+    à parte, que teria que ser gerenciado por quem chama) — assim ela vive
+    exatamente enquanto o splitter viver, sem risco do Qt destruí-la
+    sozinha enquanto uma referência Python antiga ainda aponta pra ela."""
+    old = getattr(splitter, "_panel_reveal_anim", None)
+    if old is not None:
+        old.stop()
+
+    sizes = splitter.sizes()
+    if panel_index >= len(sizes):
+        return None
+    start_width = sizes[panel_index]
+
+    anim = QVariantAnimation(splitter)
+    anim.setDuration(duration)
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+    anim.setStartValue(start_width)
+    anim.setEndValue(target_width)
+
+    def _apply(value):
+        cur = splitter.sizes()
+        if panel_index >= len(cur):
+            return
+        delta = value - cur[panel_index]
+        cur[panel_index] = value
+        # Tira/devolve a diferença do painel anterior (a lista/árvore
+        # principal) — mantém a soma total igual, senão o splitter puxaria
+        # largura de algum outro painel sem querer.
+        other = panel_index - 1 if panel_index > 0 else panel_index + 1
+        if 0 <= other < len(cur):
+            cur[other] = max(0, cur[other] - delta)
+        splitter.setSizes(cur)
+
+    def _cleanup():
+        if getattr(splitter, "_panel_reveal_anim", None) is anim:
+            splitter._panel_reveal_anim = None
+
+    anim.valueChanged.connect(_apply)
+    anim.finished.connect(_cleanup)
+    if on_finished:
+        anim.finished.connect(on_finished)
+    splitter._panel_reveal_anim = anim
+    anim.start()
+    return anim
 
 
 def _plain_text(html: str) -> str:
@@ -769,6 +831,12 @@ class ReminderCalendarItem(QFrame):
 
 class DemandPreviewPanel(QFrame):
     open_requested        = pyqtSignal(object)
+    # Emitido quando set_demand() termina de montar TUDO (inclusive a parte
+    # pesada, adiada — ver _build_file_manager) — quem for animar a abertura
+    # desse painel deve esperar esse sinal antes de começar a animação, senão
+    # a montagem pesada (mexe em disco, relayout de uma árvore de arquivos)
+    # compete com os primeiros quadros da animação e ela sai "pulando".
+    content_ready         = pyqtSignal()
 
     def __init__(self, dark=False, parent=None):
         super().__init__(parent)
@@ -901,26 +969,49 @@ class DemandPreviewPanel(QFrame):
             self._info_layout.addLayout(row)
 
         # FileManager readonly
+        if not file_service:
+            if self._current_fm:
+                self._current_fm.setParent(None)
+                self._current_fm.deleteLater()
+                self._current_fm = None
+            self.content_ready.emit()
+            return
+
+        # Construir aqui é caro de verdade (monta a árvore de arquivos
+        # inteira, mexendo em disco) — medido na prática. Adia pro próximo
+        # tick do loop de eventos, em vez de bloquear set_demand() inteiro
+        # até isso terminar. Confere se ainda é a mesma demanda quando roda —
+        # se o usuário já trocou de seleção nesse meio tempo, descarta (senão
+        # o conteúdo de arquivo de uma demanda "atrasada" apareceria por cima
+        # do preview de outra). content_ready só é emitido depois que essa
+        # parte pesada também termina — quem for animar a abertura desse
+        # painel precisa esperar esse sinal (ver MainWindow._on_demand_selected),
+        # senão essa montagem compete com os primeiros quadros da animação e
+        # ela sai "pulando" em vez de deslizar suave.
+        QTimer.singleShot(0, lambda d=demand, fs=file_service: self._build_file_manager(d, fs))
+
+    def _build_file_manager(self, demand, file_service):
+        if self._demand is None or self._demand.id != demand.id:
+            return
         if self._current_fm:
             self._current_fm.setParent(None)
             self._current_fm.deleteLater()
             self._current_fm = None
-
-        if file_service:
-            from ..widgets.file_manager import FileManagerWidget
-            fm = FileManagerWidget(
-                demand_id           = demand.id,
-                demand_title        = demand.title,
-                file_service        = file_service,
-                dark                = self._dark,
-                readonly            = True,   # <- modo somente leitura
-                enable_file_preview = False,  # <- preview de arquivo só no diálogo de detalhes
-            )
-            # Substitui o placeholder no layout
-            idx = self._layout.indexOf(self._file_manager_placeholder)
-            self._layout.insertWidget(idx, fm, 1)
-            self._file_manager_placeholder.hide()
-            self._current_fm = fm
+        from ..widgets.file_manager import FileManagerWidget
+        fm = FileManagerWidget(
+            demand_id           = demand.id,
+            demand_title        = demand.title,
+            file_service        = file_service,
+            dark                = self._dark,
+            readonly            = True,   # <- modo somente leitura
+            enable_file_preview = False,  # <- preview de arquivo só no diálogo de detalhes
+        )
+        # Substitui o placeholder no layout
+        idx = self._layout.indexOf(self._file_manager_placeholder)
+        self._layout.insertWidget(idx, fm, 1)
+        self._file_manager_placeholder.hide()
+        self._current_fm = fm
+        self.content_ready.emit()
 
     def set_dark(self, dark: bool):
         """Atualiza o tema do painel e do file manager já instanciado."""

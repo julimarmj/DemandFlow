@@ -30,6 +30,7 @@ from PyQt6.QtGui import (
 
 from infrastructure.services.file_service import DemandFileService
 from presentation.widgets.file_preview import FilePreviewPanel
+from presentation.widgets.common_widgets import animate_splitter_panel
 
 
 class _DragOutTree(QTreeWidget):
@@ -173,9 +174,14 @@ class FileManagerWidget(QWidget):
         self._drop_hint = QLabel("⬇  Arraste arquivos aqui para adicioná-los à demanda")
         self._drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._drop_hint.setFixedHeight(30)
-        self._drop_hint.setVisible(not self._readonly)
         self._drop_hint_normal_style()
         root.addWidget(self._drop_hint)
+        # setVisible só DEPOIS de já estar no layout (root.addWidget acima) —
+        # setVisible(True) enquanto o label ainda não tinha pai nenhum fazia o
+        # Qt mostrar ele por um instante como se fosse uma janela de verdade,
+        # solta no meio da tela, até ser encaixado no lugar certo — era o
+        # "flash" de janela vazia visto ao abrir uma demanda.
+        self._drop_hint.setVisible(not self._readonly)
 
         # ── Tree ──────────────────────────────────────────────────────────────
         self.tree = _DragOutTree()
@@ -209,6 +215,7 @@ class FileManagerWidget(QWidget):
         self._preview_panel = FilePreviewPanel(dark=self._dark)
         self._preview_panel.setVisible(False)
         self._preview_panel.expand_toggled.connect(self._on_preview_expand_toggled)
+        self._preview_panel.closed.connect(self._on_preview_close_requested)
         self._pre_expand_splitter_sizes: Optional[list[int]] = None
         self._splitter.addWidget(self._preview_panel)
         self._splitter.setStretchFactor(0, 1)
@@ -320,6 +327,35 @@ class FileManagerWidget(QWidget):
                 self._restore_state(item, expanded, selected)
 
         self._update_status()
+
+    def reveal_path(self, target_path: str):
+        """Expande a árvore até o arquivo indicado e o seleciona (o que já
+        dispara o preview dele sozinho, via _on_selection_changed) — usado ao
+        abrir a demanda a partir de um resultado de arquivo na Base de
+        Conhecimento, pra não deixar o usuário procurando manualmente onde
+        ele está."""
+        if self._search_input.text().strip():
+            self._search_input.clear()  # sai do modo busca — senão refresh() mostra resultados de busca, não a árvore inteira
+        self.refresh()
+
+        target = Path(target_path)
+        root = self._fs.find_demand_root(self.demand_id)
+        ancestors: set[str] = set()
+        if root is not None:
+            p = target.parent
+            root_str = str(root)
+            while True:
+                ancestors.add(str(p))
+                if str(p) == root_str or p.parent == p:
+                    break
+                p = p.parent
+
+        for i in range(self.tree.topLevelItemCount()):
+            self._restore_state(self.tree.topLevelItem(i), ancestors, {str(target)})
+
+        items = self.tree.selectedItems()
+        if items:
+            self.tree.scrollToItem(items[0])
 
     def _populate_search(self, query: str):
         results = self._fs.search_files(self.demand_id, self.demand_title, query)
@@ -617,14 +653,54 @@ class FileManagerWidget(QWidget):
         node = items[0].data(0, Qt.ItemDataRole.UserRole)
         if not node or node.get("is_dir") or node.get("is_root"):
             return
-        self._preview_panel.load_file(node["path"])
-        if not self._preview_panel.isVisible():
-            self._preview_panel.setVisible(True)
-            total = self._splitter.width()
-            min_preview = 340
-            tree_width = min(self._ideal_tree_width(), max(200, total - min_preview))
-            tree_width = max(200, tree_width)
-            self._splitter.setSizes([tree_width, max(min_preview, total - tree_width)])
+        if self._preview_panel.isVisible():
+            self._preview_panel.load_file(node["path"])
+            return
+
+        total = self._splitter.width()
+        min_preview = 340
+        tree_width = min(self._ideal_tree_width(), max(200, total - min_preview))
+        tree_width = max(200, tree_width)
+        target_preview_width = max(min_preview, total - tree_width)
+        # Árvore já vai pro tamanho final na hora — só o preview começa em 0
+        # e anima "abrindo" até o tamanho certo, em vez de aparecer com o
+        # tamanho final de uma vez.
+        self._preview_panel.show_loading()
+        self._splitter.setSizes([tree_width, 0])
+        self._preview_panel.setVisible(True)
+
+        # Só carrega o arquivo de verdade DEPOIS que o painel termina de
+        # deslizar até o tamanho final — sem isso, um documento pesado (PDF
+        # grande, DWG complexo) recalculava layout/render a cada quadro da
+        # animação (o conteúdo é redimensionado junto com o painel), o que
+        # deixava a animação visivelmente travada só pra esses arquivos.
+        path = node["path"]
+
+        def _load_after_open():
+            # Se o usuário já trocou de seleção enquanto o painel ainda
+            # deslizava (o painel já estava visível nesse momento, então
+            # quem trocou já chamou load_file() direto, no ramo de cima) —
+            # não sobrescreve com o arquivo antigo agora.
+            cur = self.tree.selectedItems()
+            cur_node = cur[0].data(0, Qt.ItemDataRole.UserRole) if cur else None
+            if cur_node and cur_node.get("path") == path:
+                self._preview_panel.load_file(path)
+
+        animate_splitter_panel(self._splitter, 1, target_preview_width, on_finished=_load_after_open)
+
+    def _on_preview_close_requested(self):
+        """FilePreviewPanel avisa (sinal `closed`) em vez de sumir na hora —
+        anima o painel encolhendo até 0 e só então esconde de verdade."""
+        # Troca pra página de "carregando" (leve) ANTES de começar a
+        # encolher — mesmo motivo do lado de abrir (ver _on_selection_changed):
+        # com o conteúdo pesado (PDF grande, DWG renderizado) ainda visível
+        # durante o encolher, cada quadro da animação redimensiona esse
+        # conteúdo junto, recalculando layout/render a cada passo e deixando
+        # o fechar visivelmente travado pros mesmos arquivos.
+        self._preview_panel.show_loading()
+        def _finish():
+            self._preview_panel.finish_close()
+        animate_splitter_panel(self._splitter, 1, 0, on_finished=_finish)
 
     def _on_preview_expand_toggled(self, expanded: bool):
         """Expandir: some com tudo que não é o preview em si (busca, árvore,
@@ -637,12 +713,15 @@ class FileManagerWidget(QWidget):
         self._status_lbl.setVisible(not expanded)
         if expanded:
             self._pre_expand_splitter_sizes = self._splitter.sizes()
-            self.tree.setVisible(False)
-            self._splitter.setSizes([0, self._splitter.width()])
+            # Anima a árvore encolhendo até sumir, em vez de sumir na hora —
+            # só esconde de verdade (tree.setVisible(False)) quando a
+            # animação termina, senão ela desapareceria instantaneamente e
+            # não haveria nada pra "encolher" de fato.
+            animate_splitter_panel(self._splitter, 0, 0, on_finished=lambda: self.tree.setVisible(False))
         else:
             self.tree.setVisible(True)
             if self._pre_expand_splitter_sizes:
-                self._splitter.setSizes(self._pre_expand_splitter_sizes)
+                animate_splitter_panel(self._splitter, 0, self._pre_expand_splitter_sizes[0])
         self.expand_toggled.emit(expanded)
 
     # ── Double-click ──────────────────────────────────────────────────────────

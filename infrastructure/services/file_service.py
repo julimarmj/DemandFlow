@@ -224,27 +224,33 @@ class DemandFileService:
 
         return root
 
-    def find_demand_root(self, demand_id: int) -> Optional[Path]:
+    def _scan_demand_root_once(self, demand_id: int) -> Optional[Path]:
+        """Uma única passada pelo base_dir, SEM retry — ver find_demand_root()
+        (usa isto por baixo) pra quando vale esperar um possível soluço de
+        sincronização. Pra buscas em massa (ex.: procurar arquivo em TODAS as
+        demandas concluídas) usar find_demand_root() ali é proibitivo: cada
+        demanda que nunca teve pasta paga os ~0,6s de retry à toa, e isso
+        multiplica pelo número de demandas — visto na prática deixando a
+        busca da Base de Conhecimento na casa de vários segundos."""
         prefix = f"{demand_id:04d}_"
+        matches = [
+            e for e in self.base_dir.iterdir()
+            if e.is_dir() and e.name.startswith(prefix)
+        ]
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return matches[0]
+        # Duplicata órfã (não deveria acontecer mais com o retry de
+        # find_demand_root, mas se acontecer): o bug sempre se manifesta como
+        # uma pasta nova vazia criada ao lado da pasta real, que já tem os
+        # arquivos — prefere quem tem mais conteúdo em vez de mtime (não
+        # confiável; uma limpeza ou sincronização pode "tocar" a pasta
+        # errada) ou ordem alfabética (arbitrário).
+        return max(matches, key=lambda e: sum(1 for f in e.rglob("*") if f.is_file()))
 
-        def _scan() -> Optional[Path]:
-            matches = [
-                e for e in self.base_dir.iterdir()
-                if e.is_dir() and e.name.startswith(prefix)
-            ]
-            if not matches:
-                return None
-            if len(matches) == 1:
-                return matches[0]
-            # Duplicata órfã (não deveria acontecer mais com o retry abaixo,
-            # mas se acontecer): o bug sempre se manifesta como uma pasta nova
-            # vazia criada ao lado da pasta real, que já tem os arquivos —
-            # prefere quem tem mais conteúdo em vez de mtime (não confiável;
-            # uma limpeza ou sincronização pode "tocar" a pasta errada) ou
-            # ordem alfabética (arbitrário).
-            return max(matches, key=lambda e: sum(1 for f in e.rglob("*") if f.is_file()))
-
-        found = _scan()
+    def find_demand_root(self, demand_id: int) -> Optional[Path]:
+        found = self._scan_demand_root_once(demand_id)
         if found is not None:
             return found
 
@@ -254,7 +260,7 @@ class DemandFileService:
         # o chamador criar uma pasta nova (o que gera duplicata órfã).
         for _ in range(2):
             time.sleep(0.3)
-            found = _scan()
+            found = self._scan_demand_root_once(demand_id)
             if found is not None:
                 return found
         return None

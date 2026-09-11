@@ -274,6 +274,7 @@ class FilePreviewPanel(QFrame):
     barra de busca, DemandDetailDialog escondendo o cabeçalho e as abas)."""
 
     expand_toggled = pyqtSignal(bool)
+    closed = pyqtSignal()
 
     def __init__(self, dark: bool = False, parent=None):
         super().__init__(parent)
@@ -461,6 +462,17 @@ class FilePreviewPanel(QFrame):
 
     # ── Carregamento ─────────────────────────────────────────────────────────
 
+    def show_loading(self):
+        """Mostra a página de "carregando" (ícone girando) sem carregar
+        nada ainda — usado por quem incorpora este painel (FileManagerWidget)
+        pra exibir isso ENQUANTO o painel ainda está deslizando pra abrir,
+        adiando o load_file() de verdade pra depois que a animação
+        terminar. Sem isso, um documento pesado (PDF grande, DWG complexo)
+        recalculava layout/render a cada quadro da animação de abrir — o
+        conteúdo sendo redimensionado junto com o painel — o que deixava a
+        animação visivelmente travada pra esses arquivos especificamente."""
+        self._stack.setCurrentIndex(self._converting_page_idx)
+
     def load_file(self, path: str):
         # Solta o PDF anterior (se algum) ANTES de decidir o que carregar
         # agora — troca de PDF pra outro PDF já se resolve sozinha (o load()
@@ -642,7 +654,25 @@ class FilePreviewPanel(QFrame):
         self.expand_toggled.emit(self._expanded)
 
     def _on_close(self):
+        # Quem incorporou esse painel (o FileManagerWidget) pode querer
+        # controlar o fechamento — ex.: animar o splitter encolhendo antes
+        # de esconder de verdade, em vez de simplesmente sumir na hora.
+        # Só se ninguém estiver ouvindo (uso avulso desse painel) que fecha
+        # direto, como sempre foi.
+        self.closed.emit()
+        if self.receivers(self.closed) == 0:
+            self.finish_close()
+
+    def finish_close(self):
+        """Esconde de verdade — chamado direto por _on_close (uso avulso,
+        sem ninguém ouvindo `closed`) ou por quem incorporou esse painel,
+        depois de terminar sua própria animação de fechar."""
         self.setVisible(False)
+        # Se quem incorporou o painel trocou pra página de "carregando" antes
+        # de encolher (ver show_loading em _on_preview_close_requested), o
+        # ícone continuaria girando escondido pra sempre — _on_stack_page_changed
+        # só para o timer quando a página TROCA, e aqui ela não troca mais.
+        self._converting_spin.stop()
         self._release_pdf()
         if self._expanded:
             # fechar já implica sair do modo expandido — sem isso quem
