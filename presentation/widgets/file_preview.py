@@ -293,6 +293,16 @@ class FilePreviewPanel(QFrame):
         # anterior terminar, derrubava o app inteiro.
         self._office_workers: list[_OfficeConvertWorker] = []
         self.setObjectName("card")
+        # O painel fica colado na árvore de arquivos (lado esquerdo, dentro
+        # do mesmo splitter) — cantos arredondados dos dois lados fariam ele
+        # parecer "flutuando" solto em vez de encostado nela, então zera só
+        # os da esquerda, mantendo os da direita como o resto dos cards.
+        self.setStyleSheet("""
+            QFrame#card {
+                border-top-left-radius: 0px;
+                border-bottom-left-radius: 0px;
+            }
+        """)
         self.setMinimumWidth(280)
         self._build()
 

@@ -30,7 +30,7 @@ from PyQt6.QtGui import (
 
 from infrastructure.services.file_service import DemandFileService
 from presentation.widgets.file_preview import FilePreviewPanel
-from presentation.widgets.common_widgets import animate_splitter_panel
+from presentation.widgets.common_widgets import animate_splitter_panel, apply_card_shadow
 
 
 class _DragOutTree(QTreeWidget):
@@ -116,6 +116,7 @@ class FileManagerWidget(QWidget):
         self._dark = dark
         self.tree.setStyleSheet(self._tree_style())
         self._drop_hint_normal_style()
+        self._apply_splitter_style()
         self._preview_panel.set_dark(dark)
         ss_input = f"""
             QLineEdit {{
@@ -138,9 +139,9 @@ class FileManagerWidget(QWidget):
         self.setStyleSheet("FileManagerWidget { background: transparent; }")
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
+        root.setSpacing(8)
 
-        # ── Barra superior: pesquisa + botão explorer ─────────────────────────
+        # ── Barra superior: pesquisa + ações rápidas ──────────────────────────
         top = QHBoxLayout()
         top.setSpacing(6)
 
@@ -161,7 +162,29 @@ class FileManagerWidget(QWidget):
             """)
         top.addWidget(self._search_input)
 
+        # Ações que antes só existiam escondidas no menu de contexto — deixa
+        # "Nova pasta" e "Adicionar arquivos" visíveis na toolbar, senão só
+        # quem clica com o botão direito por acaso descobre que dá pra criar
+        # algo aqui.
+        if not self._readonly:
+            self._new_folder_btn = QPushButton()
+            self._new_folder_btn.setObjectName("btn_icon")
+            self._new_folder_btn.setIcon(qta.icon("fa6s.folder-plus", color="#64748B"))
+            self._new_folder_btn.setToolTip("Nova pasta")
+            self._new_folder_btn.setFixedSize(32, 28)
+            self._new_folder_btn.clicked.connect(self._action_new_folder)
+            top.addWidget(self._new_folder_btn)
+
+            self._upload_btn = QPushButton()
+            self._upload_btn.setObjectName("btn_icon")
+            self._upload_btn.setIcon(qta.icon("fa6s.upload", color="#64748B"))
+            self._upload_btn.setToolTip("Adicionar arquivos")
+            self._upload_btn.setFixedSize(32, 28)
+            self._upload_btn.clicked.connect(lambda: self._action_add_files())
+            top.addWidget(self._upload_btn)
+
         self._explorer_btn = QPushButton()
+        self._explorer_btn.setObjectName("btn_icon")
         self._explorer_btn.setIcon(qta.icon("fa6s.folder-open", color="#64748B"))
         self._explorer_btn.setToolTip("Abrir pasta da demanda no Explorer")
         self._explorer_btn.setFixedSize(32, 28)
@@ -171,24 +194,27 @@ class FileManagerWidget(QWidget):
         root.addLayout(top)
 
         # ── Drop hint ─────────────────────────────────────────────────────────
+        # Só aparece DURANTE um arraste de verdade (ver dragEnterEvent/
+        # dragLeaveEvent/dropEvent) — antes ficava sempre visível, ocupando
+        # uma linha inteira permanentemente mesmo sem nenhum drag em
+        # andamento, o que virava só ruído visual fixo.
         self._drop_hint = QLabel("⬇  Arraste arquivos aqui para adicioná-los à demanda")
         self._drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._drop_hint.setFixedHeight(30)
         self._drop_hint_normal_style()
         root.addWidget(self._drop_hint)
-        # setVisible só DEPOIS de já estar no layout (root.addWidget acima) —
-        # setVisible(True) enquanto o label ainda não tinha pai nenhum fazia o
-        # Qt mostrar ele por um instante como se fosse uma janela de verdade,
-        # solta no meio da tela, até ser encaixado no lugar certo — era o
-        # "flash" de janela vazia visto ao abrir uma demanda.
-        self._drop_hint.setVisible(not self._readonly)
+        self._drop_hint.setVisible(False)
 
         # ── Tree ──────────────────────────────────────────────────────────────
         self.tree = _DragOutTree()
         self.tree.setHeaderLabels(["Nome", "Tamanho", "Modificado em"])
         self.tree.setColumnWidth(0, 340)
         self.tree.setColumnWidth(1, 80)
-        self.tree.setAlternatingRowColors(True)
+        # Zebra striping tirado — junto com os ícones nativos de arquivo já
+        # bem carregados visualmente, as linhas alternadas deixavam a lista
+        # com aparência mais "Explorer antigo" do que o resto do app; só o
+        # hover/seleção (ver _tree_style) já bastam pra guiar o olho.
+        self.tree.setAlternatingRowColors(False)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -220,6 +246,15 @@ class FileManagerWidget(QWidget):
         self._splitter.addWidget(self._preview_panel)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 0)
+        # Handle mais grosso + realce no hover — mesma solução usada na
+        # divisória do índice/editor das Notas, pra deixar clara a fronteira
+        # entre árvore e pré-visualização em vez da linha de 1px padrão.
+        self._splitter.setHandleWidth(3)
+        self._apply_splitter_style()
+        # Sombra sutil no bloco inteiro (árvore + preview) pra dar sensação
+        # de "cartão elevado" em vez de ficar chapado contra o fundo do
+        # diálogo, como o card do Gantt em Horas.
+        apply_card_shadow(self._splitter, blur=10, y_offset=2, alpha=14)
         root.addWidget(self._splitter, 1)
 
         # ── Status bar ────────────────────────────────────────────────────────
@@ -228,6 +263,13 @@ class FileManagerWidget(QWidget):
             f"font-size: 11px; color: {'#64748B' if self._dark else '#9CA3AF'}; background: transparent;"
         )
         root.addWidget(self._status_lbl)
+
+    def _apply_splitter_style(self):
+        handle_bg = "#334155" if self._dark else "#E2E8F0"
+        self._splitter.setStyleSheet(f"""
+            QSplitter::handle {{ background-color: {handle_bg}; }}
+            QSplitter::handle:hover {{ background-color: #3B82F6; }}
+        """)
 
     def _tree_style(self) -> str:
         return f"""
@@ -709,7 +751,10 @@ class FileManagerWidget(QWidget):
         próprio cabeçalho/abas, deixando o preview ocupar a janela inteira."""
         self._search_input.setVisible(not expanded)
         self._explorer_btn.setVisible(not expanded)
-        self._drop_hint.setVisible(False if expanded else not self._readonly)
+        if not self._readonly:
+            self._new_folder_btn.setVisible(not expanded)
+            self._upload_btn.setVisible(not expanded)
+        self._drop_hint.setVisible(False)
         self._status_lbl.setVisible(not expanded)
         if expanded:
             self._pre_expand_splitter_sizes = self._splitter.sizes()
@@ -753,149 +798,6 @@ class FileManagerWidget(QWidget):
                 self._action_rename()
 
     # ── Context Menu ──────────────────────────────────────────────────────────
-    '''
-    def _show_context_menu(self, pos):
-        copy_icon = qta.icon("fa5s.copy")
-        cut_icon = qta.icon("fa5s.cut")
-        paste_icon = qta.icon("fa5s.paste")
-        delete_icon = qta.icon("fa5s.trash")
-        rename_icon = qta.icon("fa5s.edit")
-        refresh_icon = qta.icon("fa5s.sync-alt")
-
-        new_folder_icon = qta.icon("fa5s.folder-plus")
-        folder_icon = qta.icon("fa5s.folder")
-        open_folder_icon = qta.icon("fa5s.folder-open")
-
-        add_file_icon = qta.icon("fa5s.file-upload")
-        network_icon = qta.icon("fa5s.network-wired")
-        file_icon = qta.icon("fa5s.file")
-
-        node = self._selected_node()
-
-        menu = QMenu(self)
-        style = QApplication.style()
-
-        if node and not node["is_dir"]:
-            act_open = menu.addAction("🔍  Abrir arquivo")
-            act_open.triggered.connect(lambda: self._ctx_open(node))
-            act_reveal = menu.addAction("📂  Mostrar no Explorer")
-            act_reveal.triggered.connect(
-                lambda: DemandFileService.open_in_explorer(node["path"])
-            )
-
-        if node and node["is_dir"]:
-            act_reveal = menu.addAction("📂  Abrir no Explorer")
-            act_reveal.triggered.connect(
-                lambda: DemandFileService.open_in_explorer(node["path"])
-            )
-
-        menu.addSeparator()
-        act_refresh = menu.addAction("🔄  Atualizar  F5")
-        act_refresh.triggered.connect(self.refresh)
-
-        # Opções de edição só aparecem se não for readonly
-        if not self._readonly:
-            menu.addSeparator()
-            menu_new = QMenu("📄  Novo", self)
-
-        # ── Novo ──────────────────────────────────────────────────────────────
-        menu_new = QMenu("Novo", self)
-        menu_new.setIcon(new_folder_icon)
-        new_items = [
-            (
-                style.standardIcon(QStyle.StandardPixmap.SP_DirIcon),
-                "Pasta",
-                self._action_new_folder
-            ),
-            (
-                self.icon_provider.icon(QFileInfo("dummy.docx")),
-                "Documento Word (.docx)",
-                lambda: self._create_empty_file("Novo Documento.docx")
-            ),
-            (
-                self.icon_provider.icon(QFileInfo("dummy.xlsx")),
-                "Planilha Excel (.xlsx)",
-                lambda: self._create_empty_file("Nova Planilha.xlsx")
-            ),
-            (
-                self.icon_provider.icon(QFileInfo("dummy.pptx")),
-                "Apresentação PowerPoint (.pptx)",
-                lambda: self._create_empty_file("Nova Apresentação.pptx")
-            ),
-            (
-                self.icon_provider.icon(QFileInfo("dummy.txt")),
-                "Documento de Texto (.txt)",
-                lambda: self._create_empty_file("Novo Texto.txt")
-            ),
-            (
-                self.icon_provider.icon(QFileInfo("dummy.zip")),
-                "Pasta compactada (.zip)",
-                lambda: self._create_empty_file("Novo Arquivo.zip")
-            ),
-        ]
-
-        for icon, text, slot in new_items:
-            a = menu_new.addAction(icon, text)
-            a.triggered.connect(slot)
-
-        menu.addMenu(menu_new)
-
-        # ── Pasta selecionada ────────────────────────────────────────────────
-        if node and node["is_dir"]:
-            menu.addSeparator()
-
-            a = menu.addAction(open_folder_icon, "Abrir no Explorer")
-            a.triggered.connect(lambda: DemandFileService.open_in_explorer(node["path"]))
-
-            menu.addSeparator()
-
-            has_clip = (
-                bool(self._clip_paths)
-                or (self._clip_path and self._clip_path.exists())
-                or bool(DemandFileService.get_clipboard_files())
-            )
-
-            if has_clip:
-                a = menu.addAction(paste_icon, "Colar\tCtrl+V")
-                a.triggered.connect(lambda: self._do_paste(node["path"]))
-
-        # ── Arquivo selecionado ──────────────────────────────────────────────
-        if node and not node["is_dir"]:
-            menu.addSeparator()
-
-            icon = node.get("icon", style.standardIcon(QStyle.StandardPixmap.SP_FileIcon))
-
-            a = menu.addAction(icon, "Abrir")
-            a.triggered.connect(lambda: DemandFileService.open_file(node["path"]))
-
-            a = menu.addAction(open_folder_icon, "Mostrar no Explorer")
-            a.triggered.connect(lambda: DemandFileService.open_in_explorer(node["path"]))
-
-        # ── Edição ───────────────────────────────────────────────────────────
-        if node and not node.get("is_root"):
-            menu.addSeparator()
-
-            a = menu.addAction(copy_icon, "Copiar\tCtrl+C")
-            a.triggered.connect(self._action_copy)
-
-            a = menu.addAction(cut_icon, "Recortar\tCtrl+X")
-            a.triggered.connect(self._action_cut)
-
-            menu.addSeparator()
-            a = menu.addAction(rename_icon, "Renomear\tF2")
-            a.triggered.connect(self._action_rename)
-
-            a = menu.addAction(delete_icon, "Excluir\tDel")
-            a.triggered.connect(self._action_delete)
-
-        # ── Geral ────────────────────────────────────────────────────────────
-        menu.addSeparator()
-
-        a = menu.addAction(refresh_icon, "Atualizar\tF5")
-        a.triggered.connect(self.refresh)
-
-        menu.exec(self.tree.viewport().mapToGlobal(pos))
-    '''
     def _show_context_menu(self, pos):
         _c  = "#94A3B8" if self._dark else "#64748B"   # ícone neutro
         _bl = "#60A5FA" if self._dark else "#2563EB"   # ícone primário/azul
@@ -1133,13 +1035,12 @@ class FileManagerWidget(QWidget):
         if self._readonly:
             event.ignore()
             return
-        if event.mimeData().hasUrls():
+        has_urls     = event.mimeData().hasUrls()
+        has_internal = event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist")
+        if has_urls or has_internal:
             event.acceptProposedAction()
             self._drop_hint_active_style()
-        elif event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
-            # Drag interno vindo da própria árvore
-            event.acceptProposedAction()
-            self._drop_hint_active_style()
+            self._drop_hint.setVisible(True)
         else:
             event.ignore()
 
@@ -1161,10 +1062,12 @@ class FileManagerWidget(QWidget):
 
     def dragLeaveEvent(self, event):
         self._drop_hint_normal_style()
+        self._drop_hint.setVisible(False)
         self._highlight_drop_target(None)
 
     def dropEvent(self, event: QDropEvent):
         self._drop_hint_normal_style()
+        self._drop_hint.setVisible(False)
         self._highlight_drop_target(None)
 
         # Descobre pasta-alvo independente do tipo de drag
