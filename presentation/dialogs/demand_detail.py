@@ -9,28 +9,33 @@ import qtawesome as qta
 from PyQt6.QtWidgets import (
     QCheckBox, QDateEdit, QDateTimeEdit, QDialog, QHeaderView, QLineEdit, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame, QScrollArea, QWidget, QComboBox,
-    QTabWidget, QFileDialog, QAbstractItemView, QTextEdit, QPlainTextEdit,
+    QTabWidget, QFileDialog, QAbstractItemView, QTextEdit, QPlainTextEdit, QStackedWidget,
 )
 from presentation.widgets.note_pad import NotePad
-from PyQt6.QtCore import QDate, QDateTime, QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import (
+    QDate, QDateTime, QSize, Qt, QUrl, pyqtSignal, QTimer,
+    QPropertyAnimation, QEasingCurve, QRect,
+)
 from PyQt6.QtGui import QColor, QDesktopServices
 import os
 
 from core.servicenow import extract_number as _servicenow_number, demand_url as _servicenow_url
 from core.domain.entities import Demand, Status, CommentType, Milestone, Reminder
 from infrastructure.services.work_hours import effective_seconds
-from presentation.widgets.common_widgets import status_badge, priority_badge, BadgeLabel, AITextEdit
+from presentation.widgets.common_widgets import (
+    status_badge, priority_badge, BadgeLabel, AITextEdit,
+)
 from presentation.widgets.spell_check import SpellCheckTextEdit
 from presentation.widgets.file_manager import FileManagerWidget
 from presentation.dialogs.general_worklog_dialog import EditWorkLogDialog
 
 STATUS_COLORS = {
-    Status.NAO_INICIADA: ("#F3F4F6", "#6B7280"),
-    Status.EM_ANDAMENTO: ("#DBEAFE", "#2563EB"),
-    Status.AGUARDANDO:   ("#FEF3C7", "#D97706"),
-    Status.BLOQUEADA:    ("#FEE2E2", "#DC2626"),
-    Status.CONCLUIDA:    ("#D1FAE5", "#059669"),
-    Status.CANCELADA:    ("#F9FAFB", "#9CA3AF"),
+    Status.NAO_INICIADA: ("#F3F4F6", "#9CA3AF"),
+    Status.EM_ANDAMENTO: ("#DBEAFE", "#60A5FA"),
+    Status.AGUARDANDO:   ("#FEF3C7", "#FBBF24"),
+    Status.BLOQUEADA:    ("#FEE2E2", "#F87171"),
+    Status.CONCLUIDA:    ("#D1FAE5", "#34D399"),
+    Status.CANCELADA:    ("#F9FAFB", "#B0B7C3"),
 }
 
 
@@ -146,15 +151,27 @@ class DemandDetailDialog(QDialog):
         # ── Header bar ────────────────────────────────────────────────────────
         header = QFrame()
         self._header_frame = header
+        # Seletor por objectName, não "QFrame" cru — um seletor de tipo sem
+        # qualificação se aplica a TODO QFrame descendente, e QLabel é
+        # subclasse de QFrame no Qt. Era exatamente isso que fazia
+        # title_lbl/desc_lbl (QLabels sem borda própria) herdarem esse
+        # border-bottom e ganharem um risco por baixo do texto sem que
+        # nenhum código tivesse pedido isso.
+        header.setObjectName("demand_header")
         header.setStyleSheet(
-            f"QFrame {{ background: {'#1E293B' if self._dark else '#FFFFFF'}; "
+            f"QFrame#demand_header {{ background: {'#1E293B' if self._dark else '#FFFFFF'}; "
             f"border-bottom: 1px solid {'#334155' if self._dark else '#E2E8F0'}; }}"
         )
         hl = QVBoxLayout(header)
-        hl.setContentsMargins(28, 20, 28, 16)
-        hl.setSpacing(8)
+        # Margens reduzidas — conteúdo mais perto dos cantos da janela em
+        # vez de sobrar tanto respiro em volta.
+        hl.setContentsMargins(18, 12, 18, 10)
+        hl.setSpacing(6)
 
-        # badges
+        # ── Linha 1: badges + ações, uma de cada ponta ───────────────────────
+        # Status/prioridade (o que é) e as ações (o que fazer com ela) na
+        # mesma linha, no topo — deixa o título logo abaixo livre pra
+        # ocupar a largura toda sem disputar espaço com os botões.
         self.badges_row = QHBoxLayout()
         self.badges_row.setSpacing(6)
 
@@ -164,34 +181,44 @@ class DemandDetailDialog(QDialog):
         self._dynamic_badges_layout.addWidget(status_badge(self.demand.status))
         self._dynamic_badges_layout.addWidget(priority_badge(self.demand.priority))
         if self.demand.is_overdue:
-            self._dynamic_badges_layout.addWidget(BadgeLabel("Atrasada", "#FEE2E2", "#DC2626"))
+            self._dynamic_badges_layout.addWidget(BadgeLabel("Atrasada", "#FEE2E2", "#F87171"))
         if self.demand.is_inactive:
-            self._dynamic_badges_layout.addWidget(BadgeLabel(f"Inativa {self.demand.days_since_activity}d", "#FEF3C7", "#D97706"))
+            self._dynamic_badges_layout.addWidget(BadgeLabel(f"Inativa {self.demand.days_since_activity}d", "#FEF3C7", "#FBBF24"))
 
         self.badges_row.addLayout(self._dynamic_badges_layout)
         self.badges_row.addStretch()
 
         _ic = "#94A3B8" if self._dark else "#64748B"
+        # Só ícone, sem rótulo — quadrados de 34px, mesmo tamanho/espírito
+        # dos botões de zoom do Gantt. O tooltip carrega o texto que sumiu.
+        _icon_btn_size = 34
 
-        self._sn_btn = QPushButton("  Abrir no ServiceNow")
+        self._sn_btn = QPushButton()
         self._sn_btn.setIcon(qta.icon("fa6s.arrow-up-right-from-square", color=_ic))
+        self._sn_btn.setFixedSize(_icon_btn_size, _icon_btn_size)
+        self._sn_btn.setToolTip("Abrir no ServiceNow")
         self._sn_btn.clicked.connect(self._open_servicenow)
         self.badges_row.addWidget(self._sn_btn)
         self._update_servicenow_button()
 
-        self._edit_btn = QPushButton("  Editar")
+        self._edit_btn = QPushButton()
         self._edit_btn.setIcon(qta.icon("fa6s.pen", color=_ic))
+        self._edit_btn.setFixedSize(_icon_btn_size, _icon_btn_size)
+        self._edit_btn.setToolTip("Editar demanda")
         self._edit_btn.clicked.connect(self._on_edit)
         self.badges_row.addWidget(self._edit_btn)
 
-        self._del_btn = QPushButton("  Remover")
-        self._del_btn.setIcon(qta.icon("fa6s.trash", color="#EF4444"))
+        self._del_btn = QPushButton()
+        self._del_btn.setIcon(qta.icon("fa6s.trash", color="#F87171"))
+        self._del_btn.setFixedSize(_icon_btn_size, _icon_btn_size)
+        self._del_btn.setToolTip("Remover demanda")
+        self._del_btn.setStyleSheet(self._danger_btn_style())
         self._del_btn.clicked.connect(self._on_delete)
         self.badges_row.addWidget(self._del_btn)
 
-
         hl.addLayout(self.badges_row)
 
+        # ── Linha 2: título ───────────────────────────────────────────────
         self.title_lbl = QLabel(self.demand.title)
         self.title_lbl.setStyleSheet(f"font-size: 20px; font-weight: 700; color: {'#E2E8F0' if self._dark else '#1E293B'};")
         # TextSelectableByKeyboard + FocusPolicy — sem isso o label nunca
@@ -205,6 +232,7 @@ class DemandDetailDialog(QDialog):
         self.title_lbl.setWordWrap(True)
         hl.addWidget(self.title_lbl)
 
+        # ── Linha 3: descrição ────────────────────────────────────────────
         self.desc_lbl = QLabel(self.demand.description)
         self.desc_lbl.setStyleSheet(f"color: {'#94A3B8' if self._dark else '#64748B'}; font-size: 13px;")
         self.desc_lbl.setWordWrap(True)
@@ -219,10 +247,7 @@ class DemandDetailDialog(QDialog):
 
         # ── Tabs ──────────────────────────────────────────────────────────────
         self.tabs = QTabWidget()
-        self.tabs.setStyleSheet(
-            f"QTabWidget::pane {{ border: none; margin-top: 0; "
-            f"background: {'#0F172A' if self._dark else 'transparent'}; }}"
-        )
+        self.tabs.setStyleSheet(self._tabs_stylesheet())
 
         _ic = "#64748B"
 
@@ -256,6 +281,53 @@ class DemandDetailDialog(QDialog):
 
         self._disable_default_buttons()
         root.addWidget(self.tabs)
+
+        # ── Indicador deslizante da aba ativa ────────────────────────────────
+        # Substitui o sublinhado estático do QSS (:selected border-bottom) —
+        # esse aqui é um retângulo separado, filho da própria QTabBar, que
+        # anima até a posição/largura da aba clicada em vez de "teleportar"
+        # pra lá. Mesma ideia do indicador do filtro de período em Horas.
+        self._tab_indicator = QWidget(self.tabs.tabBar())
+        self._tab_indicator.setStyleSheet(
+            f"background-color: {'#60A5FA' if self._dark else '#3B82F6'}; border-radius: 1px;"
+        )
+        self._tab_anim = QPropertyAnimation(self._tab_indicator, b"geometry")
+        self._tab_anim.setDuration(200)
+        self._tab_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.tabs.currentChanged.connect(self._move_tab_indicator)
+        # Só tem geometria real depois do primeiro layout — posiciona sem
+        # animar assim que a janela existir de verdade (mesmo motivo do
+        # indicador de período: geometry() de um widget ainda não mostrado
+        # não é confiável).
+        QTimer.singleShot(0, lambda: self._move_tab_indicator(self.tabs.currentIndex(), animate=False))
+
+    def _tabs_stylesheet(self) -> str:
+        # Sem qualificar por objectName: como self.tabs é o único
+        # QTabWidget filho direto desta QDialog fora dos sub-tabs internos
+        # de Apontamentos (que têm o próprio setStyleSheet e por isso não
+        # herdam este), um seletor cru aqui não vaza pra lugar nenhum
+        # inesperado. O border-bottom de :selected fica transparente —
+        # quem marca a aba ativa agora é o _tab_indicator deslizante.
+        return (
+            f"QTabWidget::pane {{ border: none; margin-top: 0; "
+            f"background: {'#0F172A' if self._dark else 'transparent'}; }}"
+            "QTabBar::tab:selected { border-bottom: 2px solid transparent; }"
+        )
+
+    def _move_tab_indicator(self, index: int, animate: bool = True):
+        if index < 0 or not hasattr(self, "_tab_indicator"):
+            return
+        rect = self.tabs.tabBar().tabRect(index)
+        if not rect.isValid():
+            return
+        target = QRect(rect.left(), rect.height() - 2, rect.width(), 2)
+        self._tab_anim.stop()
+        if animate:
+            self._tab_anim.setStartValue(self._tab_indicator.geometry())
+            self._tab_anim.setEndValue(target)
+            self._tab_anim.start()
+        else:
+            self._tab_indicator.setGeometry(target)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -312,8 +384,15 @@ class DemandDetailDialog(QDialog):
         sozinho) — usado ao abrir a demanda a partir de um resultado de
         arquivo na Base de Conhecimento."""
         self.tabs.setCurrentIndex(self.files_tab_index)
-        if reveal_file_path and hasattr(self, "_file_manager") and self._file_manager:
+        if not reveal_file_path:
+            return
+        if hasattr(self, "_file_manager") and self._file_manager:
             self._file_manager.reveal_path(reveal_file_path)
+        else:
+            # A árvore de arquivos ainda não terminou de montar (ver
+            # _build_file_manager_deferred) — guarda o caminho e revela
+            # assim que ela ficar pronta.
+            self._pending_reveal_path = reveal_file_path
 
     def _disable_default_buttons(self):
         for btn in self.findChildren(QPushButton):
@@ -322,32 +401,62 @@ class DemandDetailDialog(QDialog):
 
     # ── Actions Tab ───────────────────────────────────────────────────────────
 
-    def _render_history(self):
-        if not hasattr(self, "history_layout"):
-            return
+    @staticmethod
+    def _history_dot_color(action: str) -> str:
+        """Cor do marcador conforme o tipo de ação — dá uma leitura rápida
+        de "o que aconteceu" sem precisar ler o texto inteiro de cada linha
+        (removido/excluído chama mais atenção que um registro comum)."""
+        a = action.lower()
+        if "removid" in a or "exclu" in a or "cancelad" in a:
+            return "#F87171"
+        if "criad" in a or "conclu" in a:
+            return "#34D399"
+        if "editad" in a or "alterad" in a or "recalculad" in a:
+            return "#FBBF24"
+        return "#60A5FA"
 
-        self._clear_layout(self.history_layout)
-
-        for h in self.demand.history:
-            row = QHBoxLayout()
+    def _render_history_rows(self, layout):
+        """Monta as linhas do histórico dentro de `layout` — usado tanto na
+        primeira montagem da aba quanto no refresh (_render_history), que
+        antes duplicavam o mesmo laço byte a byte."""
+        muted = "#64748B" if self._dark else "#9CA3AF"
+        text  = "#E2E8F0" if self._dark else "#1E293B"
+        for i, h in enumerate(self.demand.history):
+            row_frame = QFrame()
+            # Listrado bem sutil pra facilitar escanear uma lista longa —
+            # o histórico pode ter dezenas de linhas (apontamento a
+            # apontamento) e antes era tudo "achatado" sem nenhuma pausa
+            # visual entre uma linha e outra.
+            if i % 2 == 0:
+                alt = "#1A2433" if self._dark else "#F8FAFC"
+                row_frame.setStyleSheet(f"QFrame {{ background: {alt}; border-radius: 4px; }}")
+            row = QHBoxLayout(row_frame)
+            row.setContentsMargins(6, 4, 6, 4)
             dt = QLabel(h.created_at.strftime("%d/%m/%Y %H:%M"))
             dt.setFixedWidth(90)
-            dt.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 12px;")
+            dt.setStyleSheet(f"color: {muted}; font-size: 12px; background: transparent;")
             dot = QLabel("●")
-            dot.setStyleSheet("color: #3B82F6; font-size: 8px;")
+            dot.setStyleSheet(f"color: {self._history_dot_color(h.action)}; font-size: 8px; background: transparent;")
             dot.setFixedWidth(16)
             act = QLabel(h.action)
-            act.setStyleSheet(f"font-size: 12px; color: {'#E2E8F0' if self._dark else '#1E293B'};")
+            act.setStyleSheet(f"font-size: 12px; color: {text}; background: transparent;")
             user = QLabel(f"— {h.user}")
-            user.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 12px;")
+            user.setStyleSheet(f"color: {muted}; font-size: 12px; background: transparent;")
             row.addWidget(dt)
             row.addWidget(dot)
             row.addWidget(act)
             row.addWidget(user)
             row.addStretch()
-            self.history_layout.addLayout(row)
+            layout.addWidget(row_frame)
 
-        self.history_layout.addStretch()
+        layout.addStretch()
+
+    def _render_history(self):
+        if not hasattr(self, "history_layout"):
+            return
+
+        self._clear_layout(self.history_layout)
+        self._render_history_rows(self.history_layout)
 
     def _build_actions_tab(self):
         w = QWidget()
@@ -573,9 +682,9 @@ class DemandDetailDialog(QDialog):
 
         ct_colors = {
             CommentType.COMMENT:  "#94A3B8",
-            CommentType.NOTE:     "#F59E0B",
-            CommentType.DECISION: "#10B981",
-            CommentType.MEETING:  "#3B82F6",
+            CommentType.NOTE:     "#FBBF24",
+            CommentType.DECISION: "#34D399",
+            CommentType.MEETING:  "#60A5FA",
         }
 
         for c in reversed(self.demand.comments):
@@ -641,26 +750,7 @@ class DemandDetailDialog(QDialog):
         self.history_layout.setContentsMargins(0, 0, 0, 0)
         self.history_layout.setSpacing(6)
 
-        for h in self.demand.history:
-            row = QHBoxLayout()
-            dt = QLabel(h.created_at.strftime("%d/%m/%Y %H:%M"))
-            dt.setFixedWidth(90)
-            dt.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 12px;")
-            dot = QLabel("●")
-            dot.setStyleSheet("color: #3B82F6; font-size: 8px;")
-            dot.setFixedWidth(16)
-            act = QLabel(h.action)
-            act.setStyleSheet(f"font-size: 12px; color: {'#E2E8F0' if self._dark else '#1E293B'};")
-            user = QLabel(f"— {h.user}")
-            user.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 12px;")
-            row.addWidget(dt)
-            row.addWidget(dot)
-            row.addWidget(act)
-            row.addWidget(user)
-            row.addStretch()
-            self.history_layout.addLayout(row)
-
-        self.history_layout.addStretch()
+        self._render_history_rows(self.history_layout)
         scroll.setWidget(self.history_container)
         layout.addWidget(scroll)
         return w
@@ -673,23 +763,79 @@ class DemandDetailDialog(QDialog):
         layout.setContentsMargins(24, 16, 24, 16)
         layout.setSpacing(0)
         self._files_tab_layout = layout
+        self._file_manager = None
+        self._pending_reveal_path = None
 
-        if self._fs:
+        if not self._fs:
+            lbl = QLabel("Serviço de arquivos não configurado.")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(lbl)
+            return w
+
+        # Construir o FileManagerWidget aqui é caro de verdade — monta a
+        # árvore de arquivos inteira, mexendo em disco (medido na prática:
+        # quase meio segundo numa demanda com bastante coisa, em pasta
+        # sincronizada tipo OneDrive). Isso bloqueava a thread de UI por
+        # completo — nada é repintado nesse meio tempo — ANTES da janela
+        # de detalhes sequer aparecer na tela. Tempo suficiente pro
+        # próprio Windows mostrar seu indicador nativo de "aplicativo não
+        # está respondendo" bem no meio da abertura (uma janelinha do
+        # sistema operacional, sem nada a ver com o Qt) — foi exatamente
+        # essa a causa de um "flash" reportado ao abrir uma demanda.
+        # Mesma solução já usada no painel de preview lateral (ver
+        # DemandPreviewPanel em common_widgets.py): mostra uma página de
+        # "carregando" na hora (rápida, sem tocar em disco) e só monta a
+        # árvore de arquivos de verdade um tick depois — a janela já
+        # aparece na tela nesse meio tempo, então a UI nunca fica travada
+        # tempo suficiente pro Windows achar que o app travou.
+        stack = QStackedWidget()
+        layout.addWidget(stack)
+
+        loading = QWidget()
+        l_layout = QVBoxLayout(loading)
+        l_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        l_layout.setSpacing(12)
+        spin_icon = qta.IconWidget("fa6s.circle-notch", color="#94A3B8", size=QSize(32, 32))
+        self._files_loading_spin = qta.Spin(spin_icon, interval=16, step=6, autostart=True)
+        spin_icon.setIcon(qta.icon("fa6s.circle-notch", color="#94A3B8", animation=self._files_loading_spin))
+        spin_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        l_layout.addWidget(spin_icon)
+        l_msg = QLabel("Carregando arquivos...")
+        l_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        l_msg.setStyleSheet("color: #94A3B8; font-size: 12px; background: transparent;")
+        l_layout.addWidget(l_msg)
+        stack.addWidget(loading)
+
+        self._files_stack = stack
+        QTimer.singleShot(0, self._build_file_manager_deferred)
+        return w
+
+    def _build_file_manager_deferred(self):
+        try:
+            stack = self._files_stack
+        except (AttributeError, RuntimeError):
+            return
+        try:
             self._file_manager = FileManagerWidget(
                 demand_id    = self.demand.id,
                 demand_title = self.demand.title,
                 file_service = self._fs,
                 dark         = self._dark,
-                parent       = w,
+                parent       = stack,
             )
-            self._file_manager.files_changed.connect(lambda: self.demand_updated.emit(self.demand))
-            self._file_manager.expand_toggled.connect(self._on_files_expand_toggled)
-            layout.addWidget(self._file_manager)
-        else:
-            lbl = QLabel("Serviço de arquivos não configurado.")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(lbl)
-        return w
+        except RuntimeError:
+            return  # diálogo já foi fechado antes desse tick rodar
+        self._file_manager.files_changed.connect(lambda: self.demand_updated.emit(self.demand))
+        self._file_manager.expand_toggled.connect(self._on_files_expand_toggled)
+        stack.addWidget(self._file_manager)
+        stack.setCurrentWidget(self._file_manager)
+        try:
+            self._files_loading_spin.setEnabled(False)
+        except Exception:
+            pass
+        if self._pending_reveal_path:
+            self._file_manager.reveal_path(self._pending_reveal_path)
+            self._pending_reveal_path = None
 
     def _on_files_expand_toggled(self, expanded: bool):
         """Botão de expandir do preview (dentro da aba Arquivos) — some com
@@ -755,7 +901,7 @@ class DemandDetailDialog(QDialog):
             today_r  = not r.done and not is_daily and r.remind_at == today
 
             row = QFrame()
-            border = "#EF4444" if overdue else "#F59E0B" if (today_r or (is_daily and not r.done)) else (
+            border = "#F87171" if overdue else "#FBBF24" if (today_r or (is_daily and not r.done)) else (
                 "#334155" if self._dark else "#E2E8F0"
             )
             row.setStyleSheet(f"""
@@ -798,15 +944,15 @@ class DemandDetailDialog(QDialog):
 
             # Badge de data
             if is_daily and not r.done:
-                date_badge = BadgeLabel("Diário", "#FEF3C7", "#D97706")
+                date_badge = BadgeLabel("Diário", "#FEF3C7", "#FBBF24")
             elif is_daily and r.done:
                 date_badge = BadgeLabel("Diário", "#F1F5F9", "#64748B")
             else:
                 date_str = r.remind_at.strftime("%d/%m/%Y")
                 if overdue:
-                    date_badge = BadgeLabel(date_str, "#FEE2E2", "#DC2626")
+                    date_badge = BadgeLabel(date_str, "#FEE2E2", "#F87171")
                 elif today_r:
-                    date_badge = BadgeLabel("Hoje", "#FEF3C7", "#D97706")
+                    date_badge = BadgeLabel("Hoje", "#FEF3C7", "#FBBF24")
                 else:
                     date_badge = BadgeLabel(date_str, "#F1F5F9", "#64748B")
             rl.addWidget(date_badge)
@@ -1093,7 +1239,7 @@ class DemandDetailDialog(QDialog):
         else:
             self.setStyleSheet("")
         self._header_frame.setStyleSheet(
-            f"QFrame {{ background: {'#1E293B' if dark else '#FFFFFF'}; "
+            f"QFrame#demand_header {{ background: {'#1E293B' if dark else '#FFFFFF'}; "
             f"border-bottom: 1px solid {'#334155' if dark else '#E2E8F0'}; }}"
         )
         self.title_lbl.setStyleSheet(
@@ -1102,13 +1248,17 @@ class DemandDetailDialog(QDialog):
         self.desc_lbl.setStyleSheet(
             f"color: {'#94A3B8' if dark else '#64748B'}; font-size: 13px;"
         )
-        self.tabs.setStyleSheet(
-            f"QTabWidget::pane {{ border: none; margin-top: 0; "
-            f"background: {'#0F172A' if dark else 'transparent'}; }}"
-        )
+        if hasattr(self, '_del_btn'):
+            self._del_btn.setStyleSheet(self._danger_btn_style())
+        self.tabs.setStyleSheet(self._tabs_stylesheet())
+        if hasattr(self, '_tab_indicator'):
+            self._tab_indicator.setStyleSheet(
+                f"background-color: {'#60A5FA' if dark else '#3B82F6'}; border-radius: 1px;"
+            )
+            self._move_tab_indicator(self.tabs.currentIndex(), animate=False)
         if hasattr(self, '_wl_summary_frame'):
             self._wl_summary_frame.setStyleSheet(
-                f"QFrame {{ background: {'#0F172A' if dark else '#F8FAFC'}; "
+                f"QFrame#wl_summary_frame {{ background: {'#0F172A' if dark else '#F8FAFC'}; "
                 f"border-bottom: 1px solid {'#334155' if dark else '#E2E8F0'}; }}"
             )
             for lbl in self._wl_stat_key_labels.values():
@@ -1118,7 +1268,7 @@ class DemandDetailDialog(QDialog):
                 )
         if hasattr(self, '_wl_footer_frame'):
             self._wl_footer_frame.setStyleSheet(
-                f"QFrame {{ background: {'#1E293B' if dark else '#F8FAFC'}; "
+                f"QFrame#wl_footer_frame {{ background: {'#1E293B' if dark else '#F8FAFC'}; "
                 f"border-top: 1px solid {'#334155' if dark else '#E2E8F0'}; }}"
             )
         self._update_status_buttons()
@@ -1203,10 +1353,10 @@ class DemandDetailDialog(QDialog):
             self._dynamic_badges_layout.addWidget(status_badge(self.demand.status))
             self._dynamic_badges_layout.addWidget(priority_badge(self.demand.priority))
             if self.demand.is_overdue:
-                self._dynamic_badges_layout.addWidget(BadgeLabel("Atrasada", "#FEE2E2", "#DC2626"))
+                self._dynamic_badges_layout.addWidget(BadgeLabel("Atrasada", "#FEE2E2", "#F87171"))
             if self.demand.is_inactive:
                 self._dynamic_badges_layout.addWidget(
-                    BadgeLabel(f"Inativa {self.demand.days_since_activity}d", "#FEF3C7", "#D97706")
+                    BadgeLabel(f"Inativa {self.demand.days_since_activity}d", "#FEF3C7", "#FBBF24")
                 )
 
         self._update_status_buttons()
@@ -1325,30 +1475,33 @@ class DemandDetailDialog(QDialog):
 
             rl.addWidget(date_edit)
 
-            # Botão excluir
-            del_btn = QPushButton()
-            del_btn.setIcon(qta.icon("fa6s.trash", color="white"))
-            del_btn.setFixedSize(28, 28)
-            del_btn.setIconSize(QSize(16, 16))
-            del_btn.setStyleSheet("""
-            QPushButton {
-                background: #EF4444;
-                border: none;
-                border-radius: 14px;
-                padding: 0px;
-            }
-            QPushButton:hover {
-                background: #DC2626;
-            }
-            """)
+            # Ícones padronizados com os dos Lembretes (mesmo par
+            # editar/excluir, mesmo estilo #btn_icon/#btn_icon_danger) —
+            # antes era só um botão de lixeira vermelho preenchido, sem
+            # nenhum jeito de editar o nome depois de criado.
+            edit_btn = QPushButton()
+            edit_btn.setObjectName("btn_icon")
+            edit_btn.setIcon(qta.icon("fa6s.pen", color="#64748B"))
+            edit_btn.setToolTip("Editar milestone")
+            edit_btn.setAutoDefault(False)
+            edit_btn.clicked.connect(lambda _, ms=m: self._edit_milestone(ms))
+            rl.addWidget(edit_btn)
 
-            del_btn.clicked.connect(
-                lambda _, ms=m: self._delete_milestone(ms)
-            )
+            del_btn = QPushButton()
+            del_btn.setObjectName("btn_icon_danger")
+            del_btn.setIcon(qta.icon("fa6s.xmark", color="#EF4444"))
+            del_btn.setToolTip("Remover milestone")
+            del_btn.setAutoDefault(False)
+            del_btn.clicked.connect(lambda _, ms=m: self._delete_milestone(ms))
             rl.addWidget(del_btn)
 
-
             self._milestones_layout.addWidget(row)
+
+        # Sem isso, as linhas ficavam se espalhando igualmente pelo espaço
+        # disponível (o scroll é redimensionável e fica mais alto que o
+        # conteúdo) em vez de empilhadas coladas no topo — os Lembretes já
+        # tinham esse addStretch() e por isso não sofriam do mesmo problema.
+        self._milestones_layout.addStretch()
 
     def _toggle_milestone(self, m, done):
         self._uc.change_milestone_status(m.id, done)
@@ -1373,6 +1526,107 @@ class DemandDetailDialog(QDialog):
         self.calendar_refresh.emit()
         self.refresh_demand()
 
+    @staticmethod
+    def _milestone_downstream_ids(milestone_id: int, all_ms: list) -> set:
+        """IDs de milestones que dependem (direta ou indiretamente) de
+        `milestone_id`) — usado pra não deixar escolher, como nova
+        dependência, algo que já depende deste (criaria um ciclo)."""
+        result = set()
+        changed = True
+        while changed:
+            changed = False
+            for ms in all_ms:
+                if ms.depends_on_id in ({milestone_id} | result) and ms.id not in result:
+                    result.add(ms.id)
+                    changed = True
+        return result
+
+    def _edit_milestone(self, m):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Editar Milestone")
+        dlg.setMinimumWidth(400)
+        dlg.setModal(True)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(24, 20, 24, 20)
+        v.setSpacing(12)
+
+        v.addWidget(QLabel("Nome *"))
+        inp_title = QLineEdit(m.title)
+        v.addWidget(inp_title)
+
+        v.addWidget(QLabel("Prazo"))
+        inp_date = QDateEdit()
+        inp_date.setCalendarPopup(True)
+        inp_date.setDisplayFormat("dd/MM/yyyy")
+        inp_date.setDate(QDate(m.deadline.year, m.deadline.month, m.deadline.day))
+        v.addWidget(inp_date)
+
+        v.addWidget(QLabel("Depende de"))
+        all_ms = self._uc.get_milestones(self.demand.id)
+        # Nem ele mesmo, nem quem já depende dele (direta ou indiretamente)
+        # — permitir isso criaria um ciclo de dependência.
+        blocked = {m.id} | self._milestone_downstream_ids(m.id, all_ms)
+        cmb_dependency = QComboBox()
+        cmb_dependency.addItem("Nenhuma", None)
+        for ms in all_ms:
+            if ms.id in blocked:
+                continue
+            cmb_dependency.addItem(ms.title, ms.id)
+        idx = cmb_dependency.findData(m.depends_on_id)
+        if idx >= 0:
+            cmb_dependency.setCurrentIndex(idx)
+        v.addWidget(cmb_dependency)
+
+        btns = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_save = QPushButton("Salvar")
+        btn_save.setObjectName("btn_primary")
+        btn_save.setAutoDefault(False)
+        btn_save.clicked.connect(dlg.accept)
+        btns.addStretch()
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        v.addLayout(btns)
+
+        if dlg.exec():
+            title = inp_title.text().strip()
+            if not title:
+                return
+            qd = inp_date.date()
+            new_deadline = date(qd.year(), qd.month(), qd.day())
+            new_dep = cmb_dependency.currentData()
+
+            # Confere contra a NOVA dependência escolhida (change_milestone_
+            # deadline só valida contra a que já está salva no banco — se as
+            # duas mudarem juntas nesta mesma edição, a validação dele sozinha
+            # não pega uma combinação inválida).
+            if new_dep is not None:
+                dep = next((x for x in all_ms if x.id == new_dep), None)
+                if dep is not None and new_deadline < dep.deadline:
+                    QMessageBox.warning(
+                        self, "Data inválida",
+                        f"O prazo não pode ser anterior ao de '{dep.title}' "
+                        f"({dep.deadline:%d/%m/%Y})."
+                    )
+                    return
+
+            if new_deadline != m.deadline:
+                try:
+                    self._uc.change_milestone_deadline(m.id, new_deadline)
+                except ValueError as exc:
+                    QMessageBox.warning(self, "Data inválida", str(exc))
+                    return
+                m.deadline = new_deadline
+
+            m.title = title
+            m.depends_on_id = new_dep
+            self._uc.save_milestone(m)
+
+            self._render_milestones()
+            self.calendar_refresh.emit()
+            self.refresh_demand()
 
     def _add_milestone(self):
 
@@ -1459,6 +1713,26 @@ class DemandDetailDialog(QDialog):
         self.refresh_demand()
 
 
+    def _danger_btn_style(self) -> str:
+        """"Remover" precisa se distinguir de "Editar"/"Abrir no ServiceNow"
+        à primeira vista — antes os três eram botões cinza idênticos, só
+        diferenciados pela cor do ícone, fácil de confundir num clique
+        rápido. Contorno vermelho em vez de preenchido: já existe uma
+        confirmação (QMessageBox) antes de excluir de verdade, então não
+        precisa do peso visual de um botão vermelho sólido — só precisa
+        ficar claramente "diferente" dos outros dois."""
+        bg_hover = "rgba(248,113,113,0.14)" if self._dark else "rgba(248,113,113,0.10)"
+        return f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid #F87171;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QPushButton:hover {{ background: {bg_hover}; }}
+            QPushButton:pressed {{ background: {bg_hover}; }}
+        """
+
     def _build_worklogs_tab(self):
         w = QWidget()
         root = QVBoxLayout(w)
@@ -1466,10 +1740,14 @@ class DemandDetailDialog(QDialog):
         root.setSpacing(0)
 
         # ── Sumário ───────────────────────────────────────────────────────────
+        # De volta a label+número simples (sem os cards coloridos) — objectName
+        # continua qualificando o seletor pra não repetir o bug do sublinhado
+        # vazando pros QLabels de dentro (QLabel é subclasse de QFrame no Qt).
         summary = QFrame()
         self._wl_summary_frame = summary
+        summary.setObjectName("wl_summary_frame")
         summary.setStyleSheet(
-            f"QFrame {{ background: {'#0F172A' if self._dark else '#F8FAFC'}; "
+            f"QFrame#wl_summary_frame {{ background: {'#0F172A' if self._dark else '#F8FAFC'}; "
             f"border-bottom: 1px solid {'#334155' if self._dark else '#E2E8F0'}; }}"
         )
         sl = QHBoxLayout(summary)
@@ -1542,8 +1820,9 @@ class DemandDetailDialog(QDialog):
         # ── Adicionar apontamento manual ──────────────────────────────────────
         footer = QFrame()
         self._wl_footer_frame = footer
+        footer.setObjectName("wl_footer_frame")
         footer.setStyleSheet(
-            f"QFrame {{ background: {'#1E293B' if self._dark else '#F8FAFC'}; "
+            f"QFrame#wl_footer_frame {{ background: {'#1E293B' if self._dark else '#F8FAFC'}; "
             f"border-top: 1px solid {'#334155' if self._dark else '#E2E8F0'}; }}"
         )
         fl = QVBoxLayout(footer)
