@@ -6,19 +6,21 @@ import sys
 import ctypes
 import ctypes.wintypes
 import json
+import logging
 from datetime import date, datetime
 from pathlib import Path
 import qtawesome as qta
 from itertools import groupby
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QFrame, QScrollArea, QSplitter, QLineEdit, QComboBox, QStatusBar,
     QSizePolicy, QApplication, QTextEdit,
-    QDialog, QTabWidget, QCalendarWidget, QMessageBox,
+    QDialog, QTabWidget, QCalendarWidget, QMessageBox, QGraphicsOpacityEffect,
+    QGraphicsDropShadowEffect,
 )
 from PyQt6.QtCore import (
-    QEvent, Qt, QTimer, pyqtSignal, QDate, QSettings, QThread,
-    QPropertyAnimation, QEasingCurve, QPoint, QRect,
+    QEvent, Qt, QTimer, pyqtSignal, QDate, QSettings, QThread, QLocale,
+    QPropertyAnimation, QEasingCurve, QPoint, QRect, QVariantAnimation,
 )
 from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QTextCharFormat, QPainter, QPen, QCursor, QFontMetrics
 
@@ -29,7 +31,8 @@ from core.domain.entities import Reminder
 from core.usecases.demand_usecases import DemandUseCases
 from presentation.widgets.common_widgets import (
     DemandPreviewPanel, MilestoneCalendarItem, ReminderCalendarItem, StatCard, MiniBarChart, DemandListItem, KanbanCard, BadgeLabel,
-    status_badge, priority_badge, _highlight_html, highlight_matches_in_text_edit, animate_splitter_panel
+    status_badge, priority_badge, _highlight_html, highlight_matches_in_text_edit, animate_splitter_panel, show_toast, NavLiftWrapper,
+    CardLiftWrapper, apply_card_shadow, KANBAN_CARD_MIME,
 )
 from core.domain.text_match import fuzzy_word_match, strip_accents
 from core.servicenow import extract_number as _servicenow_number
@@ -144,6 +147,7 @@ class _DemandFrame(QFrame):
     minimized = pyqtSignal(int)
 
     _M = 4   # largura da zona de redimensionamento (px)
+    _FRAME_RADIUS = 10   # raio dos cantos no estado flutuante normal (px)
 
     def __init__(self, demand_id: int, title: str, dlg, dark: bool, parent=None):
         super().__init__(parent)
@@ -171,32 +175,49 @@ class _DemandFrame(QFrame):
         self.setObjectName("demand_frame")
         self.setMouseTracking(True)
 
-        bg  = "#1E293B" if dark else "#FFFFFF"
-        brd = "#334155" if dark else "#CBD5E1"
-        self.setStyleSheet(
-            f"QFrame#demand_frame {{ background: {bg}; border: 1px solid {brd}; }}"
-        )
+        # Cantos quadrados quando maximizada ou encaixada (snap) numa
+        # metade/quarto da tela — só arredondada no estado flutuante normal
+        # (ver _set_square_corners, chamado depois que self._bar existir).
+        self._corners_square = False
+
+        # Sombra mais forte que a dos cards comuns — é uma janela flutuante
+        # por cima do resto da tela, não um card no fluxo normal da página,
+        # então precisa "descolar" bem mais do fundo. Sem isso era o único
+        # elemento grande do app sem nenhum apply_card_shadow.
+        apply_card_shadow(self, blur=36, y_offset=10, alpha=70)
 
         vbox = QVBoxLayout(self)
         vbox.setContentsMargins(self._M, 0, self._M, self._M)
         vbox.setSpacing(0)
 
         # ── Barra de título ──────────────────────────────────────────────
-        bar_bg  = "#0F172A" if dark else "#F1F5F9"
-        bar_brd = "#334155" if dark else "#E2E8F0"
+        # Estilo real (com o radius certo do estado atual) só é aplicado
+        # depois, por _set_square_corners — objectName já precisa existir
+        # pro seletor da QSS funcionar quando isso acontecer.
         self._bar = QFrame()
         self._bar.setObjectName("df_titlebar")
         self._bar.setFixedHeight(36)
-        self._bar.setStyleSheet(
-            f"QFrame#df_titlebar {{ background: {bar_bg};"
-            f" border-bottom: 1px solid {bar_brd}; }}"
-        )
         bh = QHBoxLayout(self._bar)
         bh.setContentsMargins(12, 0, 8, 0)
         bh.setSpacing(4)
 
-        ico = QLabel("⚡")
-        ico.setStyleSheet("font-size: 12px; background: transparent; border: none;")
+        # Mesmo "selo" do logo do app na barra lateral (quadrado com
+        # degradê azul→índigo + raio branco), só em miniatura — em vez de
+        # um raio avulso, a janela da demanda carrega o símbolo do próprio
+        # programa, como um "favicon" de janela.
+        ico = QLabel()
+        ico.setFixedSize(20, 20)
+        ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ico.setPixmap(qta.icon(
+            "fa6s.bolt", color="#FFFFFF", options=[{"offset": (0.04, 0.06)}]
+        ).pixmap(12, 12))
+        ico.setStyleSheet("""
+            QLabel {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                    stop:0 #60A5FA, stop:1 #6366F1);
+                border-radius: 5px;
+            }
+        """)
         bh.addWidget(ico)
 
         self._title_bar_lbl = QLabel(title)
@@ -229,6 +250,7 @@ class _DemandFrame(QFrame):
         self._bar.mouseMoveEvent        = self._bar_move
         self._bar.mouseReleaseEvent     = self._bar_release
         self._bar.mouseDoubleClickEvent = lambda _: self._titlebar_double_click()
+        self._set_square_corners(False)  # pinta o estilo real (flutuante = arredondada)
         vbox.addWidget(self._bar)
 
         # ── Diálogo embutido ─────────────────────────────────────────────
@@ -277,6 +299,7 @@ class _DemandFrame(QFrame):
             self._maximized = False
             self._max_btn.setIcon(qta.icon("fa6s.expand", color="#94A3B8"))
             self._max_btn.setToolTip("Maximizar")
+            self._set_square_corners(False)
         else:
             g = self.geometry()
             self._pre_max = (g.x(), g.y(), g.width(), g.height())
@@ -288,6 +311,7 @@ class _DemandFrame(QFrame):
             self._maximized = True
             self._max_btn.setIcon(qta.icon("fa6s.compress", color="#94A3B8"))
             self._max_btn.setToolTip("Restaurar")
+            self._set_square_corners(True)
         self._animate_geometry_to(target)
 
     def _restore_original(self):
@@ -295,6 +319,7 @@ class _DemandFrame(QFrame):
             self._maximized = False
             self._max_btn.setIcon(qta.icon("fa6s.expand", color="#94A3B8"))
             self._max_btn.setToolTip("Maximizar")
+            self._set_square_corners(False)
             self._animate_geometry_to(QRect(*self._original_geom))
 
     def _titlebar_double_click(self):
@@ -413,6 +438,12 @@ class _DemandFrame(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint() - self.pos()
             self._clip_cursor_to_parent()
+            # Encaixada (snap) e não maximizada: pegar a barra pra arrastar
+            # de novo já devolve os cantos arredondados, antes mesmo de
+            # mover — do jeito que estava encaixada, ela ia continuar
+            # quadrada flutuando solta pela tela, o que não faz sentido.
+            if self._corners_square and not self._maximized:
+                self._set_square_corners(False)
 
     def _bar_move(self, event):
         if self._drag_pos and (event.buttons() & Qt.MouseButton.LeftButton):
@@ -429,6 +460,10 @@ class _DemandFrame(QFrame):
             self.setGeometry(*self._snap_rect)
             self._maximized = False
             self._snap_rect = None
+            # Encaixada numa metade/quarto da tela — cantos quadrados pra
+            # encostar limpo nas bordas da área de conteúdo, mesma ideia do
+            # maximizar (vale pra encaixe parcial, não só tela cheia).
+            self._set_square_corners(True)
         ov = self._snap_overlay
         if ov:
             ov.hide()
@@ -449,19 +484,35 @@ class _DemandFrame(QFrame):
         self._unclip_cursor()
         super().closeEvent(event)
 
-    def set_dark(self, dark: bool):
-        self._dark = dark
-        bg  = "#1E293B" if dark else "#FFFFFF"
-        brd = "#334155" if dark else "#CBD5E1"
+    def _set_square_corners(self, square: bool):
+        """Cantos arredondados no estado flutuante normal; quadrados quando
+        maximizada ou encaixada (snap) numa metade/quarto da tela — pra
+        encostar limpo nas bordas/cantos da área de conteúdo em vez de
+        sobrar curva contra uma quina reta, igual ao comportamento nativo
+        do Windows. A barra de título precisa do MESMO raio nos cantos de
+        cima: ela fica colada na borda superior do frame (margem 0 ali,
+        diferente dos outros 3 lados — ver vbox.setContentsMargins acima),
+        então sem isso seu próprio canto quadrado cobriria a curva do
+        frame por baixo dela."""
+        self._corners_square = square
+        radius = 0 if square else self._FRAME_RADIUS
+        bg  = "#1E293B" if self._dark else "#FFFFFF"
+        brd = "#334155" if self._dark else "#CBD5E1"
         self.setStyleSheet(
-            f"QFrame#demand_frame {{ background: {bg}; border: 1px solid {brd}; }}"
+            f"QFrame#demand_frame {{ background: {bg}; border: 1px solid {brd};"
+            f" border-radius: {radius}px; }}"
         )
-        bar_bg  = "#0F172A" if dark else "#F1F5F9"
-        bar_brd = "#334155" if dark else "#E2E8F0"
+        bar_bg  = "#0F172A" if self._dark else "#F1F5F9"
+        bar_brd = "#334155" if self._dark else "#E2E8F0"
         self._bar.setStyleSheet(
             f"QFrame#df_titlebar {{ background: {bar_bg};"
-            f" border-bottom: 1px solid {bar_brd}; }}"
+            f" border-bottom: 1px solid {bar_brd};"
+            f" border-top-left-radius: {radius}px; border-top-right-radius: {radius}px; }}"
         )
+
+    def set_dark(self, dark: bool):
+        self._dark = dark
+        self._set_square_corners(self._corners_square)
         self._title_bar_lbl.setStyleSheet(
             f"color: {'#E2E8F0' if dark else '#1E293B'}; font-size: 13px; font-weight: 600;"
             " background: transparent; border: none;"
@@ -514,6 +565,9 @@ class _DemandFrame(QFrame):
         super().closeEvent(event)
 
 
+logger = logging.getLogger(__name__)
+
+
 class MainWindow(QMainWindow):
 
     def __init__(self, use_cases: DemandUseCases, file_service=None, ai_service=None):
@@ -524,12 +578,33 @@ class MainWindow(QMainWindow):
 
         _s = QSettings("DemandFlow", "DemandFlow")
         self._dark = _s.value("dark_mode", False, type=bool)
+        self._sidebar_collapsed = _s.value("sidebar_collapsed", False, type=bool)
         geom = _s.value("window_geometry")
         if geom:
             self.restoreGeometry(geom)
         else:
             self.setWindowState(Qt.WindowState.WindowMaximized)
         self._current_view = "dashboard"
+        # Rastreio de "quais abas já têm conteúdo pronto/em dia" — ver
+        # _mark_data_changed, _refresh_dirty_views_in_background e o trecho
+        # correspondente em _show_view. _views_loaded: já foi montada
+        # alguma vez (não precisa mais do estado "vazio, precisa carregar
+        # na hora"). _views_dirty: foi montada, mas algo mudou desde então
+        # e ela ainda não foi atualizada (nem em segundo plano, nem porque
+        # o usuário ainda não voltou pra ela).
+        self._views_loaded: set[str] = set()
+        self._views_dirty:  set[str] = set()
+        self._bg_refresh_timer = QTimer(self)
+        self._bg_refresh_timer.setSingleShot(True)
+        self._bg_refresh_timer.setInterval(400)
+        self._bg_refresh_timer.timeout.connect(self._refresh_dirty_views_in_background)
+        self._selected_demand_id = None   # id do card elevado/selado na lista de demandas
+        # "Atrasadas" (ver StatCard no dashboard) não é um valor de Status/
+        # Priority que dê pra jogar num combo — é uma propriedade calculada
+        # (is_overdue) por demanda. Guarda à parte, resetado sempre que o
+        # usuário mexe manualmente num filtro de verdade (ver _refresh_demands).
+        self._quick_overdue_filter = False
+        self._demand_card_wrappers: dict[int, CardLiftWrapper] = {}
         self._assistant_dialog = None
         self._detail_windows: dict[int, _DemandFrame] = {}   # demand_id -> floating frame
         self._demand_pills:   dict[int, QFrame] = {}   # demand_id -> pill frame
@@ -546,6 +621,7 @@ class MainWindow(QMainWindow):
         self._pill_container_frozen_size = None  # tamanho do container congelado durante o arraste
         self._gantt_zoom = 1.0                 # multiplicador de pixels-por-hora no Gantt
         self._gantt_pinned: set[int] = set()   # demandas fixadas no Gantt sem apontamentos ainda
+        self._gantt_general_pinned = False     # "Atividades Avulsas" fixada no Gantt sem apontamento ainda
         self._missing_hours_checked_date = None   # último dia em que já avisamos sobre horas faltantes
 
         # Histórico "debounced" dos ajustes na grade de Planejamento — acumula
@@ -559,7 +635,12 @@ class MainWindow(QMainWindow):
         self._planning_flush_timer.timeout.connect(self._flush_planning_history)
 
         self.setWindowTitle("DemandFlow — Gestão de Demandas")
-        self.setMinimumSize(1200, 720)
+        # 1280 media EXATO no melhor caso sintético (poucos px de sobra) —
+        # com dados reais (nomes de categoria mais longos, títulos maiores)
+        # ou escala de tela (DPI) acima de 100%, estourava e voltava a
+        # precisar de scroll horizontal no Dashboard. 1360 dá folga real,
+        # testado com dados de tamanho realista.
+        self.setMinimumSize(1440, 820)
         self.resize(1440, 860)
 
         self._update_banner  = None   # QFrame criado sob demanda
@@ -576,6 +657,11 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(3000, self._start_update_check)
         QTimer.singleShot(600, self._maybe_show_whats_new)
         QTimer.singleShot(500, self._restore_open_demands)
+        # Pré-carrega as outras abas em segundo plano pouco depois do
+        # Dashboard aparecer — mesmo mecanismo usado depois de qualquer
+        # criação/edição (ver _mark_data_changed): trata "nunca foi
+        # carregada" igual a "está desatualizada".
+        QTimer.singleShot(400, self._mark_data_changed)
 
     # ── UI Build ──────────────────────────────────────────────────────────────
 
@@ -604,7 +690,11 @@ class MainWindow(QMainWindow):
         # Content area (stack via show/hide)
         self.content_area = QWidget()
         content_layout = QVBoxLayout(self.content_area)
-        content_layout.setContentsMargins(28, 24, 28, 24)
+        # Topo reduzido (24 -> 12): esse valor é compartilhado por TODAS as
+        # views (Dashboard, Demandas, Kanban etc.) — pedido veio olhando
+        # Demandas, mas o espaço entre o topbar e o conteúdo é o mesmo em
+        # qualquer aba, então essa redução vale pra todas.
+        content_layout.setContentsMargins(28, 12, 28, 24)
         content_layout.setSpacing(0)
 
         self._views: dict[str, QWidget] = {}
@@ -628,38 +718,68 @@ class MainWindow(QMainWindow):
 
     # ── Sidebar ────────────────────────────────────────────────────────────────
 
+    _SIDEBAR_EXPANDED_W  = 220
+    _SIDEBAR_COLLAPSED_W = 68
+
     def _build_sidebar(self, parent_layout):
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(220)
+        self._sidebar = sidebar
+        sidebar.setFixedWidth(
+            self._SIDEBAR_COLLAPSED_W if self._sidebar_collapsed else self._SIDEBAR_EXPANDED_W
+        )
         sb_v = QVBoxLayout(sidebar)
         sb_v.setContentsMargins(0, 0, 0, 0)
         sb_v.setSpacing(0)
 
-        # Logo
+        # Logo — SEM layout manager aqui de propósito: ícone, nome e versão são
+        # filhos diretos de logo_frame, posicionados via .move(x, y). Layout
+        # (QHBoxLayout/QVBoxLayout + stretch/spacing/padding) deixa ajuste fino
+        # manual chato — pra mexer é só trocar os números do .move()/.resize()
+        # abaixo, sem se preocupar com o resto se reorganizando sozinho.
         logo_frame = QFrame()
-        logo_frame.setStyleSheet("padding: 5px 4px 4px;")
-        #logo_frame.setStyleSheet("padding: 20px 16px 16px;")
-        logo_v = QHBoxLayout(logo_frame)
-        logo_v.setSpacing(10)
+        logo_frame.setFixedHeight(100)   # <- altura total da área do logo
 
-        logo_icon = QLabel("⚡")
-        logo_icon.setStyleSheet("font-size: 24px;")
-        logo_icon.setFixedWidth(60)
-        logo_v.addWidget(logo_icon)
+        logo_icon = QLabel(logo_frame)
+        logo_icon.setFixedSize(38, 38)                # <- tamanho do quadrado do ícone
+        logo_icon.move(15, 30)                         # <- posição do ícone (x, y)
+        logo_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # offset compensa o glifo do fa6s.bolt não ser simetricamente
+        # centralizado no próprio quadrado — sem isso ele visualmente "sobra"
+        # pra baixo/direita dentro do tile.
+        logo_icon.setPixmap(qta.icon(
+            "fa6s.bolt", color="#FFFFFF", options=[{"offset": (0.04, 0.06)}]
+        ).pixmap(22, 22))                              # <- tamanho do raio dentro do quadrado
+        logo_icon.setStyleSheet("""
+            QLabel {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                    stop:0 #60A5FA, stop:1 #6366F1);
+                border-radius: 10px;
+            }
+        """)
+        apply_card_shadow(logo_icon, blur=14, y_offset=3, alpha=55)
 
-        logo_text = QWidget()
-        lt_v = QVBoxLayout(logo_text)
-        lt_v.setContentsMargins(0, 0, 0, 0)
-        lt_v.setSpacing(0)
-        name_lbl = QLabel("DemandFlow")
+        # Tamanho do texto é dado na mão (.resize) em vez de .adjustSize() —
+        # adjustSize() calcula ANTES do QSS (fonte/negrito) ser aplicado de
+        # verdade no widget, e o texto acaba cortado porque a caixa fica
+        # pequena demais. Só aumentar a largura/altura abaixo se cortar.
+        name_lbl = QLabel("DemandFlow", logo_frame)
         name_lbl.setObjectName("logo_label")
-        ver_lbl = QLabel(f"v{__version__}")
+        name_lbl.resize(160, 30)                       # <- tamanho da caixa do nome (w, h)
+        name_lbl.move(65, 32)                          # <- posição do nome (x, y)
+
+        ver_lbl = QLabel(f"v{__version__}", logo_frame)
         ver_lbl.setObjectName("version_label")
-        lt_v.addWidget(name_lbl)
-        lt_v.addWidget(ver_lbl)
-        logo_v.addWidget(logo_text)
-        logo_v.addStretch()
+        ver_lbl.resize(43, 20)                         # <- tamanho da caixa da versão (w, h)
+        ver_lbl.move(88, 74)                           # <- posição da versão (x, y)
+
+        # Nome e versão somem quando a sidebar está retraída — só o
+        # quadrado do ícone continua (ver _refresh_sidebar_collapsed_state).
+        self._logo_name_lbl = name_lbl
+        self._logo_ver_lbl  = ver_lbl
+        name_lbl.setVisible(not self._sidebar_collapsed)
+        ver_lbl.setVisible(not self._sidebar_collapsed)
+
         sb_v.addWidget(logo_frame)
 
         sep = QFrame()
@@ -673,6 +793,7 @@ class MainWindow(QMainWindow):
         nav_v.setSpacing(2)
 
         self._nav_buttons: dict[str, QPushButton] = {}
+        self._nav_wrappers: dict[str, NavLiftWrapper] = {}
         self._nav_icon_names: dict[str, str] = {
             "dashboard": "fa6s.gauge-high",
             "demands":   "fa6s.list-check",
@@ -682,6 +803,20 @@ class MainWindow(QMainWindow):
             "planning":  "fa6s.chart-column",
             "knowledge": "fa6s.book-open",
         }
+
+        # Botão de retrair/expandir — primeiro item da lista, com o mesmo
+        # visual e animação de elevação dos demais (NavLiftWrapper), só que
+        # sem view associada: alterna a largura da sidebar em vez de trocar
+        # de página. Nunca mostra texto (só a setinha, sempre centralizada
+        # via [collapsed="true"] fixo) — ícone/tooltip corretos são
+        # aplicados logo abaixo por _refresh_sidebar_collapsed_state().
+        self._collapse_btn = QPushButton()
+        self._collapse_btn.setObjectName("nav_btn")
+        self._collapse_btn.setProperty("collapsed", True)
+        self._collapse_btn.setFixedHeight(38)
+        self._collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._collapse_btn.clicked.connect(self._toggle_sidebar_collapse)
+        nav_v.addWidget(NavLiftWrapper(self._collapse_btn, btn_height=38))
 
         nav_items = [
             ("dashboard", "Dashboard"),
@@ -695,13 +830,16 @@ class MainWindow(QMainWindow):
 
         _nav_c = "#64748B"  # cor inicial (modo claro)
         for key, label in nav_items:
-            btn = QPushButton(label)
+            btn = QPushButton()
             btn.setIcon(qta.icon(self._nav_icon_names[key], color=_nav_c))
             btn.setObjectName("nav_btn")
             btn.setFixedHeight(38)
             btn.clicked.connect(lambda _, k=key: self._show_view(k))
-            nav_v.addWidget(btn)
+            self._apply_btn_text(btn, label)
+            wrap = NavLiftWrapper(btn, btn_height=38)
+            nav_v.addWidget(wrap)
             self._nav_buttons[key] = btn
+            self._nav_wrappers[key] = wrap
 
         nav_v.addStretch()
         sb_v.addWidget(nav_container, 1)
@@ -713,25 +851,120 @@ class MainWindow(QMainWindow):
         bot_v.setSpacing(8)
         bot_v.setContentsMargins(0, 0, 0, 0)
 
-        self.alert_btn = QPushButton("0 Alertas")
+        self._assist_btn = QPushButton()
+        self._assist_btn.setObjectName("sidebar_action_btn")
+        self._assist_btn.setIcon(qta.icon("fa6s.robot", color="#64748B"))
+        self._assist_btn.clicked.connect(self._show_assistant)
+        self._apply_btn_text(self._assist_btn, "  Assistente IA")
+        bot_v.addWidget(self._assist_btn)
+
+        self.alert_btn = QPushButton()
+        self.alert_btn.setObjectName("sidebar_action_btn")
         self.alert_btn.setIcon(qta.icon("fa6s.bell", color="#64748B"))
         self.alert_btn.clicked.connect(self._show_alerts)
+        self._apply_btn_text(self.alert_btn, "0 Alertas")
         bot_v.addWidget(self.alert_btn)
 
-        self._theme_btn = QPushButton("  Tema Escuro")
+        self._theme_btn = QPushButton()
+        self._theme_btn.setObjectName("sidebar_action_btn")
         self._theme_btn.setIcon(qta.icon("fa6s.moon", color="#64748B"))
         self._theme_btn.clicked.connect(self._toggle_theme)
+        self._apply_btn_text(self._theme_btn, "  Tema Escuro")
         bot_v.addWidget(self._theme_btn)
 
         sb_v.addWidget(bottom)
+
+        # Estado inicial correto dos ícones/tooltip do botão de retrair e da
+        # propriedade QSS "collapsed" de todo mundo, caso a sidebar já tenha
+        # carregado retraída (preferência salva de uma sessão anterior).
+        self._refresh_sidebar_collapsed_state()
+
+        # Sombra sutil pra separar a sidebar da área de conteúdo com mais
+        # clareza do que só a linha de 1px da borda — desloca só pra
+        # direita (positivo em x, 0 em y), já que a sidebar fica colada na
+        # borda esquerda da janela e o que precisa se destacar é a divisa
+        # dela com o conteúdo principal, à direita.
+        sidebar_shadow = QGraphicsDropShadowEffect(sidebar)
+        sidebar_shadow.setBlurRadius(16)
+        sidebar_shadow.setOffset(3, 0)
+        sidebar_shadow.setColor(QColor(0, 0, 0, 35))
+        sidebar.setGraphicsEffect(sidebar_shadow)
+
         parent_layout.addWidget(sidebar)
+
+    def _apply_btn_text(self, btn: QPushButton, text: str):
+        """Define o texto 'de verdade' de um botão da sidebar (navegação,
+        Assistente IA, Alertas, Tema, retrair/expandir) — usar sempre isso
+        em vez de btn.setText() direto nesses botões. Guarda o texto numa
+        property e só mostra ele se a sidebar estiver expandida; retraída,
+        o botão fica só com o ícone. Sem isso, uma atualização de texto
+        enquanto retraída (ex.: contador de alertas, "Tema Claro"/"Tema
+        Escuro") faria o texto reaparecer até a próxima retração."""
+        btn.setProperty("_full_text", text)
+        btn.setText("" if self._sidebar_collapsed else text)
+
+    def _toggle_sidebar_collapse(self):
+        self._sidebar_collapsed = not self._sidebar_collapsed
+        QSettings("DemandFlow", "DemandFlow").setValue("sidebar_collapsed", self._sidebar_collapsed)
+        self._refresh_sidebar_collapsed_state()
+        self._animate_sidebar_width()
+
+    def _refresh_sidebar_collapsed_state(self):
+        collapsed = self._sidebar_collapsed
+
+        self._logo_name_lbl.setVisible(not collapsed)
+        self._logo_ver_lbl.setVisible(not collapsed)
+
+        # Retrair/expandir fica só com a setinha sempre — nunca mostra
+        # texto, independente do estado (por isso não passa por
+        # _apply_btn_text nem entra na lista de botões abaixo).
+        color = "#94A3B8" if self._dark else "#64748B"
+        self._collapse_btn.setIcon(qta.icon(
+            "fa6s.angles-right" if collapsed else "fa6s.angles-left", color=color))
+        self._collapse_btn.setToolTip("Expandir menu" if collapsed else "Retrair menu")
+
+        buttons = [self._assist_btn, self.alert_btn, self._theme_btn, *self._nav_buttons.values()]
+        for btn in buttons:
+            # Reaplica o texto já guardado — só precisa disso pra
+            # esconder/mostrar de novo (a lógica de mostrar ou não já está
+            # dentro de _apply_btn_text).
+            self._apply_btn_text(btn, btn.property("_full_text") or "")
+            # [collapsed="true"] no QSS zera o padding lateral do botão e
+            # centraliza o ícone (a versão expandida usa padding assimétrico
+            # pra caber o texto do lado do ícone) — sem reavaliar o estilo
+            # depois de mudar a property, o QSS de seletor dinâmico não
+            # atualiza sozinho.
+            btn.setProperty("collapsed", collapsed)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            if not collapsed:
+                btn.setToolTip("")  # expandida: o texto já diz tudo, sem tooltip redundante
+        if collapsed:
+            for btn in self._nav_buttons.values():
+                btn.setToolTip(btn.property("_full_text") or "")
+            self._assist_btn.setToolTip(self._assist_btn.property("_full_text").strip())
+            self.alert_btn.setToolTip(self.alert_btn.property("_full_text").strip())
+            self._theme_btn.setToolTip(self._theme_btn.property("_full_text").strip())
+
+    def _animate_sidebar_width(self):
+        target = self._SIDEBAR_COLLAPSED_W if self._sidebar_collapsed else self._SIDEBAR_EXPANDED_W
+        if getattr(self, "_sidebar_width_anim", None) is not None:
+            self._sidebar_width_anim.stop()
+        anim = QVariantAnimation(self)
+        anim.setDuration(200)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self._sidebar.width())
+        anim.setEndValue(target)
+        anim.valueChanged.connect(lambda v: self._sidebar.setFixedWidth(int(v)))
+        self._sidebar_width_anim = anim
+        anim.start()
 
     # ── Topbar ─────────────────────────────────────────────────────────────────
 
     def _build_topbar(self, parent_layout):
         topbar = QFrame()
         topbar.setObjectName("topbar")
-        topbar.setFixedHeight(64)
+        topbar.setFixedHeight(56)
         tb_h = QHBoxLayout(topbar)
         tb_h.setContentsMargins(1, 0, 24, 2)
         tb_h.setSpacing(12)
@@ -768,11 +1001,18 @@ class MainWindow(QMainWindow):
         self._demand_pills_layout.setAlignment(Qt.AlignmentFlag.AlignBottom)
         tb_h.addWidget(pills_container, 0, Qt.AlignmentFlag.AlignBottom)
 
-        # Assistant
-        self._assist_btn = QPushButton("  Assistente IA")
-        self._assist_btn.setIcon(qta.icon("fa6s.robot", color="#64748B"))
-        self._assist_btn.clicked.connect(self._show_assistant)
-        tb_h.addWidget(self._assist_btn)
+        # Separa as pílulas das demandas fixadas do botão de ação — sem isso
+        # os dois grupos ficavam meio grudados/confundidos visualmente.
+        # (Assistente IA saiu daqui, agora mora junto de Alertas/Tema no
+        # rodapé da sidebar — ver _build_sidebar.)
+        pills_sep = QFrame()
+        pills_sep.setObjectName("topbar_pills_sep")
+        pills_sep.setFrameShape(QFrame.Shape.VLine)
+        # Expanding (em vez de altura fixa) pra sempre preencher a altura
+        # real do topbar, mesmo que ela mude no futuro.
+        pills_sep.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        tb_h.addWidget(pills_sep)
+        tb_h.addSpacing(4)
 
         # New demand
         self._new_btn = QPushButton("  Nova Demanda")
@@ -780,6 +1020,16 @@ class MainWindow(QMainWindow):
         self._new_btn.setIcon(qta.icon("fa6s.plus", color="#FFFFFF"))
         self._new_btn.clicked.connect(self._open_new_demand)
         tb_h.addWidget(self._new_btn)
+
+        # Mesma ideia da sombra da sidebar — separa o topbar da área de
+        # conteúdo abaixo dele com mais clareza que só a borda de 2px.
+        # Desloca pra baixo (positivo em y), que é o lado que precisa se
+        # destacar (a divisa com o conteúdo principal).
+        topbar_shadow = QGraphicsDropShadowEffect(topbar)
+        topbar_shadow.setBlurRadius(16)
+        topbar_shadow.setOffset(0, 3)
+        topbar_shadow.setColor(QColor(0, 0, 0, 35))
+        topbar.setGraphicsEffect(topbar_shadow)
 
         parent_layout.addWidget(topbar)
 
@@ -792,7 +1042,7 @@ class MainWindow(QMainWindow):
 
         container = QWidget()
         v = QVBoxLayout(container)
-        v.setSpacing(20)
+        v.setSpacing(14)
         v.setContentsMargins(0, 0, 0, 0)
 
         # Stats row
@@ -818,19 +1068,23 @@ class MainWindow(QMainWindow):
         self.chart_priority_frame.setObjectName("card")
         self.chart_priority_frame.setMinimumHeight(200)
         self.chart_priority_frame.setSizePolicy(card_size_policy)
-        charts_row.addWidget(self.chart_priority_frame)
+        # Stretch igual (1) nos três — sem isso, o card "Por Categoria" (com
+        # nomes de categoria livres/mais compridos que os labels fixos de
+        # Status/Prioridade) tende a puxar mais largura pra si por ter um
+        # sizeHint maior, empurrando o total da linha pra além do viewport.
+        charts_row.addWidget(self.chart_priority_frame, 1)
 
         self.chart_status_frame = QFrame()
         self.chart_status_frame.setObjectName("card")
         self.chart_status_frame.setMinimumHeight(200)
         self.chart_status_frame.setSizePolicy(card_size_policy)
-        charts_row.addWidget(self.chart_status_frame)
+        charts_row.addWidget(self.chart_status_frame, 1)
 
         self.chart_category_frame = QFrame()
         self.chart_category_frame.setObjectName("card")
         self.chart_category_frame.setMinimumHeight(200)
         self.chart_category_frame.setSizePolicy(card_size_policy)
-        charts_row.addWidget(self.chart_category_frame)
+        charts_row.addWidget(self.chart_category_frame, 1)
 
         v.addLayout(charts_row)
 
@@ -840,15 +1094,26 @@ class MainWindow(QMainWindow):
 
         self.kpi_frame = QFrame()
         self.kpi_frame.setObjectName("card")
-        self.kpi_frame.setFixedWidth(280)
+        # Faixa (não largura fixa) — em janelas apertadas/DPI mais alto ele
+        # cede espaço pros outros dois em vez de segurar 260px sempre, que
+        # empurrava "Demandas Recentes"/"Próximos Prazos" pra precisar de
+        # scroll horizontal antes da hora.
+        self.kpi_frame.setMinimumWidth(190)
+        self.kpi_frame.setMaximumWidth(260)
+        self.kpi_frame.setMinimumHeight(170)
         bottom_row.addWidget(self.kpi_frame)
 
         self.recent_frame = QFrame()
         self.recent_frame.setObjectName("card")
-        bottom_row.addWidget(self.recent_frame)
+        self.recent_frame.setMinimumHeight(170)
+        bottom_row.addWidget(self.recent_frame, 1)
+
+        self.deadlines_frame = QFrame()
+        self.deadlines_frame.setObjectName("card")
+        self.deadlines_frame.setMinimumHeight(170)
+        bottom_row.addWidget(self.deadlines_frame, 1)
 
         v.addLayout(bottom_row)
-
         v.addStretch()
 
         w.setWidget(container)
@@ -864,13 +1129,18 @@ class MainWindow(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
 
-        for label, val, color, icon in [
-            ("Em Aberto",     stats["open"],     "#3B82F6", "📋"),
-            ("Atrasadas",     stats["overdue"],  "#EF4444", "⚠️"),
-            ("Concluídas",    stats["done"],     "#10B981", "✅"),
-            ("Críticas",      stats["critical"], "#DC2626", "🔴"),
+        # Atrasadas/Críticas só "acendem" a cor de alerta quando há de fato
+        # algo a reportar — com valor 0, ficam neutras (cinza) em vez de
+        # parecerem um problema que não existe.
+        _neutral = "#64748B" if self._dark else "#94A3B8"
+        for label, val, color, icon, on_click in [
+            ("Em Aberto",     stats["open"],     "#60A5FA", "fa6s.clipboard-list",        self._filter_by_open),
+            ("Atrasadas",     stats["overdue"],  "#F87171" if stats["overdue"]  > 0 else _neutral, "fa6s.triangle-exclamation", self._filter_by_overdue),
+            ("Críticas",      stats["critical"], "#FB7185" if stats["critical"] > 0 else _neutral, "fa6s.circle-exclamation",   lambda: self._filter_by_priority(Priority.CRITICA)),
+            ("Concluídas",    stats["done"],     "#34D399", "fa6s.circle-check",          lambda: self._filter_by_status(Status.CONCLUIDA)),
         ]:
-            card = StatCard(label, str(val), color, icon, self._dark)
+            card = StatCard(label, str(val), color, icon, self._dark, clickable=True)
+            card.clicked.connect(on_click)
             self.stats_layout.addWidget(card)
 
         # Charts
@@ -879,7 +1149,7 @@ class MainWindow(QMainWindow):
 
             if layout is None:
                 layout = QVBoxLayout(frame)
-                layout.setContentsMargins(16, 16, 16, 16)
+                layout.setContentsMargins(16, 12, 16, 12)
 
             while layout.count():
                 item = layout.takeAt(0)
@@ -909,20 +1179,22 @@ class MainWindow(QMainWindow):
         )[:6]
         rebuild_chart(self.chart_category_frame, cat_data, "Por Categoria", on_click=self._filter_by_category)
 
-        # KPIs
+        # KPIs — grade 2 colunas em vez de empilhado numa coluna só (que
+        # sobrava bastante espaço vazio entre os itens num card estreito).
         kpi_l = self.kpi_frame.layout()
 
         if kpi_l is None:
-            kpi_l = QVBoxLayout(self.kpi_frame)
-            kpi_l.setContentsMargins(16, 16, 16, 16)
-            kpi_l.setSpacing(16)
+            kpi_l = QGridLayout(self.kpi_frame)
+            kpi_l.setContentsMargins(16, 12, 16, 12)
+            kpi_l.setHorizontalSpacing(12)
+            kpi_l.setVerticalSpacing(12)
 
         while kpi_l.count():
             item = kpi_l.takeAt(0)
 
             if item.widget():
                 item.widget().deleteLater()
-                
+
         total_h = stats["total_hours"]
         done_d  = [d for d in demands if d.status == Status.CONCLUIDA and d.estimated_hours > 0]
         eff_vals = [d.real_hours / d.estimated_hours * 100 for d in done_d]
@@ -932,34 +1204,36 @@ class MainWindow(QMainWindow):
         done_all  = [d for d in demands if d.status == Status.CONCLUIDA]
         taxa = f"{len(done_all)/len(demands)*100:.0f}%" if demands else "—"
 
-        for lbl, val, color in [
-            ("Total horas trabalhadas", f"{total_h:.0f}h",    "#3B82F6"),
-            ("Horas estimadas total",   f"{est_total:.0f}h",  "#8B5CF6"),
-            ("Taxa de conclusão",       taxa,                  "#10B981"),
-            ("Eficiência estimativa",   eff,                  "#F59E0B"),
-            ("Demandas inativas",       str(inactive),        "#EF4444" if inactive > 0 else "#10B981"),
-        ]:
+        kpi_items = [
+            ("Total horas trabalhadas", f"{total_h:.0f}h",    "#60A5FA"),
+            ("Horas estimadas total",   f"{est_total:.0f}h",  "#A78BFA"),
+            ("Taxa de conclusão",       taxa,                  "#34D399"),
+            ("Eficiência estimativa",   eff,                  "#FBBF24"),
+            ("Demandas inativas",       str(inactive),        "#F87171" if inactive > 0 else "#34D399"),
+        ]
+        for i, (lbl, val, color) in enumerate(kpi_items):
             block = QWidget()
             block.setStyleSheet("background: transparent;")
             bl = QVBoxLayout(block)
             bl.setContentsMargins(0, 0, 0, 0)
             bl.setSpacing(2)
             l = QLabel(lbl)
+            l.setWordWrap(True)
             l.setStyleSheet(f"font-size: 11px; color: {'#94A3B8' if self._dark else '#64748B'}; font-weight: 500; background: transparent;")
             v_lbl = QLabel(val)
             v_lbl.setStyleSheet(f"font-size: 24px; font-weight: 700; color: {color}; background: transparent;")
             bl.addWidget(l)
             bl.addWidget(v_lbl)
-            kpi_l.addWidget(block)
-        kpi_l.addStretch()
+            kpi_l.addWidget(block, i // 2, i % 2)
+        kpi_l.setRowStretch((len(kpi_items) - 1) // 2 + 1, 1)
 
         # Recent
         rec_l = self.recent_frame.layout()
 
         if rec_l is None:
             rec_l = QVBoxLayout(self.recent_frame)
-            rec_l.setContentsMargins(16, 16, 16, 16)
-            rec_l.setSpacing(8)
+            rec_l.setContentsMargins(16, 12, 16, 10)
+            rec_l.setSpacing(4)
 
         while rec_l.count():
             item = rec_l.takeAt(0)
@@ -967,11 +1241,26 @@ class MainWindow(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
 
+        hdr_row = QHBoxLayout()
         hdr = QLabel("Demandas Recentes")
         hdr.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {'#94A3B8' if self._dark else '#64748B'};")
-        rec_l.addWidget(hdr)
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+        see_all_btn = QPushButton("Ver todas →")
+        see_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        see_all_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; border: none; padding: 0;
+                color: {'#60A5FA' if self._dark else '#3B82F6'};
+                font-size: 12px; font-weight: 600;
+            }}
+            QPushButton:hover {{ text-decoration: underline; }}
+        """)
+        see_all_btn.clicked.connect(lambda: self._show_view("demands"))
+        hdr_row.addWidget(see_all_btn)
+        rec_l.addLayout(hdr_row)
 
-        recent_demands = sorted(demands, key=lambda d: d.last_activity, reverse=True)[:6]
+        recent_demands = sorted(demands, key=lambda d: d.last_activity, reverse=True)[:5]
         if not recent_demands:
             empty = QLabel("Nenhuma demanda recente.")
             empty.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 12px;")
@@ -985,29 +1274,101 @@ class MainWindow(QMainWindow):
                 "QFrame#recent_item { background: transparent; border-radius: 6px; }"
                 f"QFrame#recent_item:hover {{ background: {'#1E293B' if self._dark else '#F8FAFC'}; }}"
             )
+            item_frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
             row = QHBoxLayout(item_frame)
-            row.setContentsMargins(4, 4, 4, 4)
+            row.setContentsMargins(4, 2, 4, 2)
             row.setSpacing(10)
             sb = status_badge(d.status)
-            name = QLabel()
+            name = QLabel(d.title)
             name.setStyleSheet("font-size: 12px; background: transparent;")
+            # Quebra de linha em vez de reticências: um QLabel de uma linha só
+            # sem wrap tem minimumSizeHint == sizeHint (baseado no texto ATUAL)
+            # — depois que a janela alarga o bastante pra mostrar o título
+            # inteiro, esse mínimo "gruda" nesse valor largo e o card nunca
+            # mais encolhe de volta abaixo dele, mesmo a janela ficando menor
+            # depois. Com wrap, o mínimo passa a ser só a palavra mais larga,
+            # então ele sempre pode encolher — e o título continua legível
+            # (quebrado em vez de cortado).
+            name.setWordWrap(True)
             name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-            # Elide pelo espaço em pixels realmente disponível, não por uma
-            # contagem fixa de caracteres — um corte fixo (ex.: 52 chars)
-            # tanto corta cedo demais pra fontes largas quanto desperdiça
-            # espaço sobrando pra fontes estreitas.
-            full_title = d.title
-            def _elide_name(event, lbl=name, text=full_title):
-                fm = QFontMetrics(lbl.font())
-                lbl.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, lbl.width()))
-                QLabel.resizeEvent(lbl, event)
-            name.resizeEvent = _elide_name
-            name.setToolTip(full_title)
-            row.addWidget(sb)
+            # Centralizado com a altura toda do texto (não colado em cima) —
+            # importa principalmente quando o título quebra em 2 linhas.
+            row.addWidget(sb, 0, Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(name, 1)
             item_frame.mouseDoubleClickEvent = lambda _, demand=d: self._open_demand_detail(demand)
             rec_l.addWidget(item_frame)
         rec_l.addStretch()
+
+        # Próximos Prazos — faltava algo no dashboard sobre O QUE está
+        # vencendo (só o número em "Atrasadas" não diz quais nem o que
+        # vence em seguida); ordenado pelo prazo mais próximo, atrasadas
+        # aparecem primeiro naturalmente.
+        dl_l = self.deadlines_frame.layout()
+
+        if dl_l is None:
+            dl_l = QVBoxLayout(self.deadlines_frame)
+            dl_l.setContentsMargins(16, 12, 16, 10)
+            dl_l.setSpacing(4)
+
+        while dl_l.count():
+            item = dl_l.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        dl_hdr = QLabel("Próximos Prazos")
+        dl_hdr.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {'#94A3B8' if self._dark else '#64748B'};")
+        dl_l.addWidget(dl_hdr)
+
+        today = date.today()
+        upcoming = sorted(
+            [d for d in demands if d.status not in (Status.CONCLUIDA, Status.CANCELADA)],
+            key=lambda d: d.deadline
+        )[:5]
+
+        if not upcoming:
+            empty = QLabel("Nenhum prazo pendente.")
+            empty.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 12px;")
+            dl_l.addWidget(empty)
+
+        for d in upcoming:
+            delta = (d.deadline - today).days
+            if delta < 0:
+                chip_text, chip_bg, chip_fg = "Atrasada", "#FEE2E2", "#F87171"
+            elif delta == 0:
+                chip_text, chip_bg, chip_fg = "Hoje", "#FEF3C7", "#FBBF24"
+            elif delta == 1:
+                chip_text, chip_bg, chip_fg = "Amanhã", "#FEF3C7", "#FBBF24"
+            else:
+                chip_text = d.deadline.strftime("%d/%m")
+                chip_bg, chip_fg = "#F3F4F6", ("#94A3B8" if self._dark else "#6B7280")
+
+            item_frame = QFrame()
+            item_frame.setObjectName("recent_item")
+            item_frame.setCursor(Qt.CursorShape.PointingHandCursor)
+            item_frame.setStyleSheet(
+                "QFrame#recent_item { background: transparent; border-radius: 6px; }"
+                f"QFrame#recent_item:hover {{ background: {'#1E293B' if self._dark else '#F8FAFC'}; }}"
+            )
+            item_frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+            row = QHBoxLayout(item_frame)
+            row.setContentsMargins(4, 2, 4, 2)
+            row.setSpacing(10)
+            chip = BadgeLabel(chip_text, chip_bg, chip_fg)
+            name = QLabel(d.title)
+            name.setStyleSheet("font-size: 12px; background: transparent;")
+            # Quebra de linha em vez de reticências — mesmo motivo do bloco
+            # "Demandas Recentes" acima: um label de uma linha só sem wrap
+            # nunca encolhe de volta abaixo do texto mais largo que já
+            # mostrou.
+            name.setWordWrap(True)
+            name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            # Centralizado com a altura toda do texto (não colado em cima) —
+            # importa principalmente quando o título quebra em 2 linhas.
+            row.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(name, 1)
+            item_frame.mouseDoubleClickEvent = lambda _, demand=d: self._open_demand_detail(demand)
+            dl_l.addWidget(item_frame)
+        dl_l.addStretch()
 
     # ── Links dos gráficos do dashboard para a lista de Demandas ───────────────
 
@@ -1020,9 +1381,18 @@ class MainWindow(QMainWindow):
     def _filter_by_category(self, category: str):
         self._apply_demand_filter(category=category)
 
-    def _apply_demand_filter(self, status=None, priority=None, category=None):
+    def _filter_by_open(self):
+        """'Em Aberto' não é um Status único — é "tudo que não é Concluída
+        nem Cancelada", que já é o filtro padrão da lista (ver
+        _refresh_demands) quando nenhum status está selecionado."""
+        self._apply_demand_filter()
+
+    def _filter_by_overdue(self):
+        self._apply_demand_filter(overdue_only=True)
+
+    def _apply_demand_filter(self, status=None, priority=None, category=None, overdue_only=False):
         """Reseta os filtros da view Demandas e aplica apenas o filtro indicado
-        (vindo de um clique nos gráficos/lista do dashboard), depois navega para lá."""
+        (vindo de um clique nos gráficos/cards do dashboard), depois navega pra lá."""
         widgets = (self.filter_status, self.filter_priority, self.filter_category, self.search_input)
         for w in widgets:
             w.blockSignals(True)
@@ -1048,7 +1418,17 @@ class MainWindow(QMainWindow):
         for w in widgets:
             w.blockSignals(False)
 
+        self._quick_overdue_filter = overdue_only
+
+        # _show_view() só reconstrói o conteúdo se a aba nunca foi
+        # carregada ou está "suja" (ver _refresh_view) — como os widgets
+        # acima tiveram os sinais bloqueados de propósito (pra não disparar
+        # um _refresh_demands() por combo trocado, redundante), a aba
+        # "demands" pode estar carregada e "limpa" mesmo com o filtro
+        # tendo mudado de verdade — sem isso, a lista ficava mostrando o
+        # filtro ANTERIOR até o usuário mexer em algum controle na mão.
         self._show_view("demands")
+        self._refresh_demands(keep_quick_filter=True)
 
     # ── Demands View ───────────────────────────────────────────────────────────
 
@@ -1059,44 +1439,118 @@ class MainWindow(QMainWindow):
         v.setSpacing(8)
 
         # ── Filtros — ficam FORA do splitter, ocupam só o necessário ─────────
+        # Colunas com título (mesmo estilo "label_section" usado no resto do
+        # app: pequeno, maiúsculo, com letter-spacing) em vez de combos soltos
+        # sem indicação nenhuma do que cada um filtra — e sem a margem padrão
+        # (~9-11px) que um QHBoxLayout usa quando não se define nada, que
+        # sobrava um respiro grande em volta da linha inteira sem motivo.
         filters = QHBoxLayout()
-        filters.setSpacing(8)
+        filters.setContentsMargins(0, 0, 0, 4)
+        filters.setSpacing(16)
 
-        self.filter_status = QComboBox()
-        self.filter_status.addItem("Todos os Status", "")
-        for s in Status:
-            self.filter_status.addItem(qta.icon(s.fa_icon, color=s.color), s.label, s)
-        self.filter_status.currentIndexChanged.connect(self._refresh_demands)
-        filters.addWidget(self.filter_status)
+        def _filter_column(title: str, widget) -> QVBoxLayout:
+            col = QVBoxLayout()
+            col.setSpacing(3)
+            lbl = QLabel(title)
+            lbl.setObjectName("label_section")
+            col.addWidget(lbl)
+            col.addWidget(widget)
+            return col
 
-        self.filter_priority = QComboBox()
-        self.filter_priority.addItem("Todas as Prioridades", "")
-        for p in Priority:
-            self.filter_priority.addItem(p.label, p)
-        self.filter_priority.currentIndexChanged.connect(self._refresh_demands)
-        filters.addWidget(self.filter_priority)
-
-        self.filter_category = QComboBox()
-        self.filter_category.addItem("Todas as Categorias", "")
-        for c in CATEGORIES:
-            self.filter_category.addItem(c, c)
-        self.filter_category.currentIndexChanged.connect(self._refresh_demands)
-        filters.addWidget(self.filter_category)
-
-                # Search
+        # Busca — primeira coluna da linha agora, com título "BUSCAR" igual
+        # aos filtros (antes ficava isolada num canto à direita).
         self.search_input = QLineEdit()
         self.search_input.setObjectName("search_input")
         self.search_input.setPlaceholderText("🔍  Buscar demandas...")
-        self.search_input.setFixedWidth(280)
+        self.search_input.setFixedWidth(200)
         self.search_input.textChanged.connect(self._on_search)
-        filters.addWidget(self.search_input)
+        filters.addLayout(_filter_column("BUSCAR", self.search_input))
+
+        # Grupo de organização (Status/Prioridade/Categoria/Ordenar) bem
+        # juntos entre si (2px) — layout próprio só pra esse grupo, separado
+        # do spacing "filters" usa pro resto (separador, Buscar).
+        org_row = QHBoxLayout()
+        org_row.setSpacing(2)
+
+        # Mais estreitos ("quadrados", perto da largura de um ícone só) em
+        # vez de compridos — o texto do item selecionado ainda aparece,
+        # só elide (Qt corta com "...") se não couber.
+        _COMBO_W = 92
+
+        self.filter_status = QComboBox()
+        self.filter_status.setFixedWidth(_COMBO_W)
+        self.filter_status.addItem("Todos", "")
+        for s in Status:
+            self.filter_status.addItem(qta.icon(s.fa_icon, color=s.color), s.label, s)
+        self.filter_status.currentIndexChanged.connect(self._refresh_demands)
+        org_row.addLayout(_filter_column("STATUS", self.filter_status))
+
+        self.filter_priority = QComboBox()
+        self.filter_priority.setFixedWidth(_COMBO_W)
+        self.filter_priority.addItem("Todas", "")
+        for p in Priority:
+            self.filter_priority.addItem(p.label, p)
+        self.filter_priority.currentIndexChanged.connect(self._refresh_demands)
+        org_row.addLayout(_filter_column("PRIORIDADE", self.filter_priority))
+
+        self.filter_category = QComboBox()
+        self.filter_category.setFixedWidth(_COMBO_W)
+        self.filter_category.addItem("Todas", "")
+        for c in CATEGORIES:
+            self.filter_category.addItem(c, c)
+        self.filter_category.currentIndexChanged.connect(self._refresh_demands)
+        org_row.addLayout(_filter_column("CATEGORIA", self.filter_category))
+
+        filters.addLayout(org_row)
+
+        # Separador — marca visualmente onde termina o grupo de organização
+        # (Status/Prioridade/Categoria) e começa o Ordenar, que fica fora
+        # desse grupo apertado de 2px, com o respiro normal do resto da linha.
+        org_sep = QFrame()
+        org_sep.setFrameShape(QFrame.Shape.VLine)
+        org_sep.setStyleSheet(f"color: {'#334155' if self._dark else '#E2E8F0'};")
+        filters.addWidget(org_sep)
+
+        # Ordenar — a lista antes só tinha UMA ordem fixa (atrasada > prioridade
+        # > prazo > atividade); "Padrão" mantém exatamente esse comportamento,
+        # as outras opções são pra quando o usuário quer escanear por um
+        # critério específico.
+        self.sort_combo = QComboBox()
+        self.sort_combo.setFixedWidth(_COMBO_W)
+        for label, key in [
+            ("Padrão",          "default"),
+            ("Prazo",           "deadline"),
+            ("Prioridade",      "priority"),
+            ("Atividade recente", "activity"),
+            ("Título (A-Z)",    "title"),
+        ]:
+            self.sort_combo.addItem(label, key)
+        self.sort_combo.currentIndexChanged.connect(self._refresh_demands)
+        filters.addLayout(_filter_column("ORDENAR", self.sort_combo))
 
         filters.addStretch()
+
+        # Sobra no final da linha: "Limpar filtros" (só quando algum filtro/
+        # busca está ativo) + a contagem de demandas.
+        self.clear_filters_btn = QPushButton("✕  Limpar filtros")
+        self.clear_filters_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_filters_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; border: none; padding: 0;
+                color: {'#60A5FA' if self._dark else '#3B82F6'};
+                font-size: 12px; font-weight: 600;
+            }}
+            QPushButton:hover {{ text-decoration: underline; }}
+        """)
+        self.clear_filters_btn.clicked.connect(self._clear_demand_filters)
+        self.clear_filters_btn.hide()
+        filters.addWidget(self.clear_filters_btn, 0, Qt.AlignmentFlag.AlignBottom)
+
         self.demand_count_lbl = QLabel("")
         self.demand_count_lbl.setStyleSheet(
             f"color: {'#94A3B8' if self._dark else '#9CA3AF'}; font-size: 12px;"
         )
-        filters.addWidget(self.demand_count_lbl)
+        filters.addWidget(self.demand_count_lbl, 0, Qt.AlignmentFlag.AlignBottom)
 
         # Linha de filtros tem altura fixa (só o necessário)
         filters_widget = QWidget()
@@ -1124,9 +1578,45 @@ class MainWindow(QMainWindow):
         self.demands_scroll.setWidget(self.demands_container)
         self.demands_splitter.addWidget(self.demands_scroll)
 
+        # "Aparecer suave" a cada filtro/busca — ver _refresh_demands /
+        # _animate_demands_fade_in. Testei colocar um QGraphicsOpacityEffect
+        # direto no demands_container (o widget rolável, com os cards de
+        # verdade como filhos) de duas formas diferentes, e as DUAS
+        # corromperam a pintura do Qt de um jeito real e reproduzível — a
+        # lista ficava em branco pra sempre (contagem certa, widgets
+        # existindo de verdade, só não pintavam), mesmo evitando animar
+        # enquanto escondido e mesmo com debounce evitando repetir a
+        # animação rápido demais. Comum aos dois: um QGraphicsEffect
+        # anexado a um widget DENTRO de um QScrollArea cujos filhos são
+        # destruídos/recriados com frequência (cada tecla digitada na
+        # busca reconstrói a lista inteira).
+        #
+        # Em vez de mexer em QUALQUER efeito nos cards de verdade, uso um
+        # retângulo sólido simples (sem filho nenhum, nunca destruído,
+        # nunca dentro da área rolável) sobreposto na área da lista, que
+        # começa cobrindo tudo e vai ficando transparente — visualmente é
+        # a mesma sensação de "a lista aparecendo suave", mas o efeito de
+        # opacidade fica só nesse retângulo simples, isolado de toda a
+        # complexidade (e da fragilidade) dos cards de verdade.
+        self._demands_fade_overlay = QWidget(self.demands_scroll.viewport())
+        self._demands_fade_overlay.hide()
+        self._demands_fade_overlay_effect = QGraphicsOpacityEffect(self._demands_fade_overlay)
+        self._demands_fade_overlay_effect.setOpacity(0.0)
+        self._demands_fade_overlay.setGraphicsEffect(self._demands_fade_overlay_effect)
+        self._demands_fade_anim = None
+        # Debounced: uma busca com digitação rápida chama isso a cada
+        # tecla — só a última de uma rajada de chamadas rápidas
+        # efetivamente dispara o fade, depois que elas realmente pararem
+        # por um tempinho (senão a lista "pisca" a cada caractere).
+        self._demands_fade_debounce = QTimer(self)
+        self._demands_fade_debounce.setSingleShot(True)
+        self._demands_fade_debounce.setInterval(150)
+        self._demands_fade_debounce.timeout.connect(self._start_demands_fade_animation)
+
         # Preview panel
         self._preview_panel = DemandPreviewPanel(self._dark, parent=self)
         self._preview_panel.open_requested.connect(self._open_demand_detail)
+        self._preview_panel.demand_updated.connect(lambda d: (self._refresh_view(), self._mark_data_changed()))
         self._preview_panel.setVisible(False)
         self.demands_splitter.addWidget(self._preview_panel)
 
@@ -1414,7 +1904,15 @@ class MainWindow(QMainWindow):
         else:
             _return_to_layout()
 
-    def _refresh_demands(self):
+    def _refresh_demands(self, keep_quick_filter: bool = False):
+        # O quick-filter "Atrasadas" (ver _filter_by_overdue) só deve
+        # sobreviver à chamada que ELE MESMO disparou — qualquer troca de
+        # verdade num filtro/busca/ordenação pelo usuário (todas essas
+        # conectadas direto a este método) precisa derrubá-lo, senão ele
+        # fica "grudado" escondido mesmo depois do usuário mudar de ideia.
+        if not keep_quick_filter:
+            self._quick_overdue_filter = False
+
         # Collect filters
         status_data   = self.filter_status.currentData()
         priority_data = self.filter_priority.currentData()
@@ -1437,16 +1935,27 @@ class MainWindow(QMainWindow):
         if not isinstance(status_data, Status):
             demands = [d for d in demands if d.status not in (Status.CONCLUIDA, Status.CANCELADA)]
 
-        demands = sorted(
-            demands,
-            key=lambda d: (
-                not d.is_overdue,               # atrasadas primeiro
-                -d.priority.weight,             # crítica > alta > média > baixa
-                d.deadline,                     # prazo mais próximo
-                d.last_activity                 # mais antigas sem atividade primeiro
-            )
-        )
-        
+        if self._quick_overdue_filter:
+            demands = [d for d in demands if d.is_overdue]
+
+        sort_key = self.sort_combo.currentData() or "default"
+        sort_funcs = {
+            "default":  lambda d: (not d.is_overdue, -d.priority.weight, d.deadline, d.last_activity),
+            "deadline": lambda d: d.deadline,
+            "priority": lambda d: -d.priority.weight,
+            "activity": lambda d: d.last_activity,
+            "title":    lambda d: d.title.casefold(),
+        }
+        # "Atividade recente" é a única ordem que faz mais sentido decrescente
+        # (mais recente primeiro) — as outras (prazo, prioridade, título) são
+        # naturalmente crescentes.
+        demands = sorted(demands, key=sort_funcs.get(sort_key, sort_funcs["default"]),
+                          reverse=(sort_key == "activity"))
+
+        has_filters = bool(search_text) or isinstance(status_data, Status) or \
+            isinstance(priority_data, Priority) or bool(category_data) or self._quick_overdue_filter
+        self.clear_filters_btn.setVisible(has_filters)
+
         # Clear
         while self.demands_list_layout.count():
             item = self.demands_list_layout.takeAt(0)
@@ -1456,19 +1965,130 @@ class MainWindow(QMainWindow):
         self.demand_count_lbl.setText(f"{len(demands)} demanda{'s' if len(demands) != 1 else ''}")
 
         if not demands:
-            empty = QLabel("Nenhuma demanda encontrada")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setStyleSheet(f"color: {'#64748B' if self._dark else '#9CA3AF'}; font-size: 14px; padding: 60px;")
-            self.demands_list_layout.addWidget(empty)
+            self.demands_list_layout.addWidget(
+                self._build_demands_empty_state(has_filters)
+            )
         else:
+            self._demand_card_wrappers = {}
             for d in demands:
                 item = DemandListItem(d, self._dark, search_query=search_text)
-                item.selected.connect(self._on_demand_selected)
+                item.selected.connect(self._on_demand_card_selected)
                 item.double_clicked.connect(self._open_demand_detail)
-                self.demands_list_layout.addWidget(item)
+                wrap = CardLiftWrapper(item)
+                wrap.set_active(d.id == self._selected_demand_id)
+                self.demands_list_layout.addWidget(wrap)
+                self._demand_card_wrappers[d.id] = wrap
 
         self.demands_list_layout.addStretch()
         self._save_demand_filters()
+        self._animate_demands_fade_in()
+
+    def _animate_demands_fade_in(self):
+        """Chamado toda vez que a lista de demandas é reconstruída (filtro,
+        busca, criar/editar/excluir demanda) — a reconstrução do CONTEÚDO em
+        si continua instantânea. Cobre a lista JÁ NESSA HORA, de forma
+        síncrona, com o retângulo sólido opaco — o usuário nunca chega a
+        ver o conteúdo novo "pipocar" antes de ser coberto, porque a
+        cobertura acontece no mesmo instante da troca de conteúdo, não
+        depois. Só o momento de REVELAR (a animação em si, ver
+        _start_demands_fade_animation) é debounced: só começa a desaparecer
+        depois que essa função para de ser chamada por 150ms — uma busca
+        com digitação rápida mantém a cobertura firme, sem tentar revelar
+        e recobrir a cada tecla, só quando o usuário realmente parar."""
+        old = self._demands_fade_anim
+        if old is not None:
+            old.stop()
+            self._demands_fade_anim = None
+
+        if self._current_view != "demands":
+            self._demands_fade_debounce.stop()
+            self._demands_fade_overlay.hide()
+            return
+
+        # Cobre a área da lista com um retângulo sólido (cor de fundo da
+        # página), opaco, JÁ NESSA HORA — antes de devolver o controle pro
+        # loop de eventos, então o Qt nunca chega a pintar um quadro com o
+        # conteúdo novo exposto antes da cobertura.
+        overlay = self._demands_fade_overlay
+        vp = self.demands_scroll.viewport()
+        overlay.setGeometry(0, 0, vp.width(), vp.height())
+        overlay.setStyleSheet(
+            f"background-color: {'#0F172A' if self._dark else '#F8FAFC'}; border: none;"
+        )
+        self._demands_fade_overlay_effect.setOpacity(1.0)
+        overlay.show()
+        overlay.raise_()
+
+        self._demands_fade_debounce.start()   # reinicia a contagem a cada chamada
+
+    def _start_demands_fade_animation(self):
+        # Só dispara depois de 150ms sem nenhuma chamada nova a
+        # _animate_demands_fade_in — se a aba mudou nesse meio tempo, não
+        # anima nada numa área que pode estar escondida agora.
+        if self._current_view != "demands":
+            return
+
+        overlay = self._demands_fade_overlay
+        anim = QPropertyAnimation(self._demands_fade_overlay_effect, b"opacity", self)
+        anim.setDuration(280)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.0)
+        anim.finished.connect(overlay.hide)
+        self._demands_fade_anim = anim
+        anim.start()
+
+    def _build_demands_empty_state(self, has_filters: bool) -> QWidget:
+        """Estado vazio da lista de demandas — em vez de só um texto cinza
+        centralizado, mostra um ícone + título + subtítulo e uma ação
+        direta: 'Limpar filtros' quando o vazio é resultado de uma
+        busca/filtro sem resultado, ou 'Nova Demanda' quando não há
+        nenhuma demanda cadastrada ainda."""
+        muted = '#64748B' if self._dark else '#94A3B8'
+        wrap = QWidget()
+        v = QVBoxLayout(wrap)
+        v.setContentsMargins(40, 70, 40, 70)
+        v.setSpacing(6)
+        v.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        icon_lbl = QLabel()
+        icon_name = "fa6s.magnifying-glass" if has_filters else "fa6s.inbox"
+        icon_lbl.setPixmap(qta.icon(icon_name, color=muted).pixmap(40, 40))
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        v.addWidget(icon_lbl)
+
+        title = QLabel("Nenhuma demanda encontrada" if has_filters else "Nenhuma demanda cadastrada")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet(f"color: {'#E2E8F0' if self._dark else '#334155'}; font-size: 15px; font-weight: 600; background: transparent;")
+        v.addWidget(title)
+
+        subtitle = QLabel(
+            "Tente ajustar a busca ou os filtros aplicados." if has_filters
+            else "Comece criando a primeira demanda."
+        )
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        subtitle.setStyleSheet(f"color: {muted}; font-size: 12px; background: transparent;")
+        v.addWidget(subtitle)
+
+        v.addSpacing(10)
+        btn = QPushButton("  Limpar filtros" if has_filters else "  Nova Demanda")
+        btn.setIcon(qta.icon("fa6s.xmark" if has_filters else "fa6s.plus", color="white"))
+        btn.setObjectName("btn_primary")
+        btn.setAutoDefault(False)
+        btn.setFixedWidth(160)
+        if has_filters:
+            btn.clicked.connect(self._clear_demand_filters)
+        else:
+            btn.clicked.connect(self._open_new_demand)
+        v.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        return wrap
+
+    def _clear_demand_filters(self):
+        self.search_input.clear()
+        self.filter_status.setCurrentIndex(0)
+        self.filter_priority.setCurrentIndex(0)
+        self.filter_category.setCurrentIndex(0)
 
     def _save_demand_filters(self):
         s = QSettings("DemandFlow", "DemandFlow")
@@ -1479,13 +2099,19 @@ class MainWindow(QMainWindow):
         s.setValue("filters/priority", pr.value if isinstance(pr, Priority) else "")
         s.setValue("filters/category", cat if isinstance(cat, str) else "")
         s.setValue("filters/search",   self.search_input.text())
+        s.setValue("filters/sort",     self.sort_combo.currentData() or "default")
 
     def _restore_demand_filters(self):
         s = QSettings("DemandFlow", "DemandFlow")
         for widget in (self.filter_status, self.filter_priority,
-                       self.filter_category, self.search_input):
+                       self.filter_category, self.search_input, self.sort_combo):
             widget.blockSignals(True)
         try:
+            sort_val = s.value("filters/sort", "default")
+            idx = self.sort_combo.findData(sort_val)
+            if idx >= 0:
+                self.sort_combo.setCurrentIndex(idx)
+
             st_val = s.value("filters/status", "")
             if st_val:
                 try:
@@ -1513,45 +2139,141 @@ class MainWindow(QMainWindow):
             self.search_input.setText(s.value("filters/search", ""))
         finally:
             for widget in (self.filter_status, self.filter_priority,
-                           self.filter_category, self.search_input):
+                           self.filter_category, self.search_input, self.sort_combo):
                 widget.blockSignals(False)
+
+    def _on_demand_card_selected(self, demand):
+        """Wrapper fino em torno de _on_demand_selected: além de abrir o
+        preview, 'sela' o card clicado na posição elevada (igual à barra
+        lateral) e solta o anterior. Guarda o id selecionado à parte
+        (self._selected_demand_id) pra reaplicar depois de cada
+        reconstrução da lista (busca/filtro recria todos os widgets)."""
+        old_id = self._selected_demand_id
+        self._selected_demand_id = demand.id
+        if old_id is not None and old_id != demand.id:
+            old_wrap = self._demand_card_wrappers.get(old_id)
+            if old_wrap is not None:
+                try:
+                    old_wrap.set_active(False)
+                except RuntimeError:
+                    pass
+        new_wrap = self._demand_card_wrappers.get(demand.id)
+        if new_wrap is not None:
+            new_wrap.set_active(True)
+        self._on_demand_selected(demand)
 
     def _on_demand_selected(self, demand):
         full = self._uc.get(demand.id)
         if not full:
             return
-        if self._preview_panel.isVisible():
-            self._preview_panel.set_demand(full, self._fs)
+
+        # isVisible() sozinho não basta pra decidir "já está aberto, só
+        # troca o conteúdo": ele já fica True assim que a animação de
+        # ABRIR começa, mas também continua True durante boa parte da
+        # animação de FECHAR (só vira False no fim dela) — clicar rápido
+        # numa demanda enquanto o preview anterior ainda está fechando
+        # cairia nesse caminho "rápido" sem redirecionar a animação, e o
+        # painel acabava preso fechado. Confere também a largura atual:
+        # só é "aberto de verdade" se já estiver perto da largura final.
+        cur_width = self.demands_splitter.sizes()[1] if self._preview_panel.isVisible() else 0
+        if self._preview_panel.isVisible() and cur_width >= 300:
+            # Trocar de demanda com o painel já aberto também dispara a
+            # parte pesada de set_demand() (montar a árvore de arquivos —
+            # mexe em disco). Sem mostrar a página de carregando aqui, o
+            # conteúdo trocava na hora (título/badges) mas os arquivos só
+            # apareciam um instante depois "pipocando" por cima — mesmo
+            # padrão de página de carregando já usado na abertura inicial
+            # do painel, só que sem a animação de largura (já está aberto).
+            self._preview_panel.show_loading()
+
+            def _on_switch_content_ready():
+                try:
+                    self._preview_panel.content_ready.disconnect(_on_switch_content_ready)
+                except TypeError:
+                    pass
+                self._preview_panel.show_content()
+
+            self._preview_panel.content_ready.connect(_on_switch_content_ready)
+            self._preview_panel.set_demand(full, self._fs, self._uc)
             return
 
         # Começa com 0 de largura e deixa a animação "abrir" — sem isso o
         # setSizes([..., 340]) direto faz o painel aparecer com o tamanho
         # final de uma vez, sem efeito nenhum de deslizar.
-        total = self.demands_splitter.width()
-        self.demands_splitter.setSizes([total, 0])
-        self._preview_panel.setVisible(True)
+        #
+        # O painel tem um minimumWidth (260px) pra impedir que o usuário o
+        # arraste menor que isso depois de aberto, e o splitter tem
+        # setChildrenCollapsible(False) (pra não deixar arrastar o painel
+        # da LISTA até sumir) — mas as duas coisas juntas também impedem o
+        # painel de PREVIEW de começar a animação em 0: assim que ele fica
+        # visível, o QSplitter já trava a largura dele em 260px (o maior
+        # entre o mínimo explícito e o mínimo do conteúdo interno), ANTES
+        # da animação sequer começar — confirmado na prática (sizes()
+        # ficava [x, 260] ou [x, 144] logo depois do setVisible(True), não
+        # [x, 0]). É exatamente o "já aparece com um tamanho e só depois
+        # cresce". Relaxa as duas restrições durante a abertura e restaura
+        # depois que a animação termina (já na largura final, 340 > 260,
+        # então o mínimo real nunca fica violado de verdade nesse ponto).
+        self._preview_panel.setMinimumWidth(0)
+        self.demands_splitter.setChildrenCollapsible(True)
+        self._preview_panel.show_loading()
 
-        # Só começa a animar depois que o conteúdo (inclusive a parte pesada,
-        # a árvore de arquivos) termina de montar — ver DemandPreviewPanel.
-        # content_ready. Sem esperar isso, aquela montagem competia com os
-        # primeiros quadros da animação e ela saía "pulando" direto pra
-        # quase o final, em vez de deslizar suave (medido na prática).
-        def _start_anim():
+        # Só reseta pra 0 e mostra o painel se ele ainda estiver de fato
+        # fechado — se já tiver alguma largura (interrompendo uma animação
+        # de abrir OU fechar em andamento), continua dali, sem "pular pra
+        # trás" visualmente antes de seguir pra 340.
+        # Mostra a página de "carregando" (ícone girando) ANTES de começar
+        # a animação, e só troca pro conteúdo de verdade quando as DUAS
+        # coisas terminarem: a animação de largura E a montagem do conteúdo
+        # (content_ready — inclusive a parte pesada, a árvore de arquivos).
+        # Sem isso, o conteúdo real ficava sendo "revelado" aos poucos
+        # conforme o painel abria, em vez de aparecer já pronto de uma vez.
+        if not self._preview_panel.isVisible():
+            total = self.demands_splitter.width()
+            self.demands_splitter.setSizes([total, 0])
+            self._preview_panel.setVisible(True)
+
+        state = {"anim_done": False, "content_done": False}
+
+        def _maybe_reveal():
+            if state["anim_done"] and state["content_done"]:
+                self._preview_panel.show_content()
+
+        def _on_anim_finished():
+            self._preview_panel.setMinimumWidth(260)
+            self.demands_splitter.setChildrenCollapsible(False)
+            state["anim_done"] = True
+            _maybe_reveal()
+
+        def _on_content_ready():
             try:
-                self._preview_panel.content_ready.disconnect(_start_anim)
+                self._preview_panel.content_ready.disconnect(_on_content_ready)
             except TypeError:
                 pass
-            animate_splitter_panel(self.demands_splitter, 1, 340)
+            state["content_done"] = True
+            _maybe_reveal()
 
-        self._preview_panel.content_ready.connect(_start_anim)
-        self._preview_panel.set_demand(full, self._fs)
+        self._preview_panel.content_ready.connect(_on_content_ready)
+        animate_splitter_panel(self.demands_splitter, 1, 340, on_finished=_on_anim_finished)
+        self._preview_panel.set_demand(full, self._fs, self._uc)
 
     def _hide_preview(self):
         if not self._preview_panel.isVisible():
             return
 
+        # Mesmo motivo do _on_demand_selected: sem relaxar essas duas
+        # restrições aqui, o painel nunca conseguiria encolher visualmente
+        # abaixo do mínimo (o QSplitter barra), então o fechamento pararia
+        # de "verdade" ali e só sumiria de golpe no final via
+        # setVisible(False).
+        self._preview_panel.setMinimumWidth(0)
+        self.demands_splitter.setChildrenCollapsible(True)
+
         def _finish():
             self._preview_panel.setVisible(False)
+            self._preview_panel.setMinimumWidth(260)
+            self.demands_splitter.setChildrenCollapsible(False)
+            self._preview_panel.setMinimumWidth(260)
 
         animate_splitter_panel(self.demands_splitter, 1, 0, on_finished=_finish)
 
@@ -1590,27 +2312,7 @@ class MainWindow(QMainWindow):
             col_frame.setMinimumWidth(240)
             col_frame.setMaximumWidth(300)
             col_frame.setObjectName("kanban_column")
-            col_frame.setStyleSheet(f"""
-                QFrame#kanban_column {{
-                    border: 1px solid {'#334155' if self._dark else '#E2E8F0'};
-                    border-radius: 12px;
-                }}
-            """)
-            '''
-            col_frame.setStyleSheet(f"""
-                QFrame {{
-                    background: transparent;
-                    border: none;
-                }}
-            """)
-            col_frame.setStyleSheet(f"""
-                QFrame {{
-                    background: {'#0F172A' if self._dark else '#F8FAFC'};
-                    border: 1px solid {'#334155' if self._dark else '#E2E8F0'};
-                    border-radius: 12px;
-                }}
-            """)
-            '''
+            col_frame.setStyleSheet(self._kanban_column_border(False))
             col_v = QVBoxLayout(col_frame)
             col_v.setContentsMargins(10, 10, 10, 10)
             col_v.setSpacing(8)
@@ -1643,24 +2345,109 @@ class MainWindow(QMainWindow):
             cards_v.setContentsMargins(0, 0, 0, 0)
             cards_v.setSpacing(6)
 
-            for d in col_demands:
-                card = KanbanCard(d, self._dark)
-                card.clicked.connect(self._open_demand_detail)
-                cards_v.addWidget(card)
-
-            if not col_demands:
-                empty = QLabel("—")
-                empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                empty.setStyleSheet(f"color: {'#475569' if self._dark else '#CBD5E1'}; font-size: 12px; padding: 20px;")
-                cards_v.addWidget(empty)
-
-            cards_v.addStretch()
+            if col_demands:
+                for d in col_demands:
+                    card = KanbanCard(d, self._dark)
+                    card.clicked.connect(self._open_demand_detail)
+                    cards_v.addWidget(CardLiftWrapper(card))
+                cards_v.addStretch()
+            else:
+                # Centralizado (stretch nos dois lados) em vez de encostado
+                # no topo — coluna vazia vira um "espaço em branco intencional"
+                # em vez de uma sobra de layout.
+                muted = '#475569' if self._dark else '#CBD5E1'
+                cards_v.addStretch()
+                empty_icon = QLabel()
+                empty_icon.setPixmap(qta.icon('fa6s.inbox', color=muted).pixmap(22, 22))
+                empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                cards_v.addWidget(empty_icon)
+                empty_text = QLabel("Nenhuma demanda")
+                empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty_text.setStyleSheet(f"color: {muted}; font-size: 12px;")
+                cards_v.addWidget(empty_text)
+                cards_v.addStretch()
             col_scroll.setWidget(cards_container)
             col_v.addWidget(col_scroll)
+
+            # Arrastar um KanbanCard (ver _start_drag em common_widgets.py) e
+            # soltar em cima de QUALQUER um desses três widgets muda o status
+            # da demanda pra desta coluna — os três ficam com os mesmos
+            # handlers porque não dá pra saber de antemão qual deles o Qt vai
+            # escolher como alvo real do drop (o card em si tem
+            # setAcceptDrops(False), então o evento borbulha até um destes).
+            for drop_target in (col_frame, col_scroll, cards_container):
+                drop_target.setAcceptDrops(True)
+                drop_target.dragEnterEvent = (
+                    lambda e, f=col_frame, s=status: self._kanban_drag_enter(e, f, s))
+                drop_target.dragMoveEvent = self._kanban_drag_move
+                drop_target.dragLeaveEvent = (
+                    lambda e, f=col_frame: self._kanban_drag_leave(e, f))
+                drop_target.dropEvent = (
+                    lambda e, f=col_frame, s=status: self._kanban_drop(e, f, s))
 
             self.kanban_layout.addWidget(col_frame)
 
         self.kanban_layout.addStretch()
+
+    def _kanban_column_border(self, highlighted: bool) -> str:
+        # Fundo sutil (nem branco/slate igual aos cards, nem igual ao fundo
+        # da página) pra coluna ler como uma "bandeja" — sem isso ela é só
+        # um contorno vazio e as colunas quase sem card viram um buraco
+        # grande e sem graça embaixo do cabeçalho.
+        base_bg = '#18233A' if self._dark else '#F1F5F9'
+        if highlighted:
+            border, bg = "#60A5FA", ("rgba(96,165,250,0.16)" if self._dark else "rgba(96,165,250,0.10)")
+        else:
+            border, bg = ('#334155' if self._dark else '#E2E8F0'), base_bg
+        return f"""
+            QFrame#kanban_column {{
+                border: {'2px' if highlighted else '1px'} solid {border};
+                border-radius: 12px;
+                background: {bg};
+            }}
+        """
+
+    def _kanban_drag_enter(self, event, col_frame, status):
+        if event.mimeData().hasFormat(KANBAN_CARD_MIME):
+            event.acceptProposedAction()
+            col_frame.setStyleSheet(self._kanban_column_border(True))
+        else:
+            event.ignore()
+
+    def _kanban_drag_move(self, event):
+        if event.mimeData().hasFormat(KANBAN_CARD_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def _kanban_drag_leave(self, event, col_frame):
+        col_frame.setStyleSheet(self._kanban_column_border(False))
+
+    def _kanban_drop(self, event, col_frame, status: Status):
+        col_frame.setStyleSheet(self._kanban_column_border(False))
+        if not event.mimeData().hasFormat(KANBAN_CARD_MIME):
+            event.ignore()
+            return
+        try:
+            demand_id = int(bytes(event.mimeData().data(KANBAN_CARD_MIME)).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            event.ignore()
+            return
+        event.acceptProposedAction()
+
+        demand = self._uc.get(demand_id)
+        if demand is None or demand.status == status:
+            return  # solta na mesma coluna (ou demanda já não existe): nada a fazer
+
+        try:
+            self._uc.change_status(demand_id, status)
+        except Exception as e:
+            QMessageBox.warning(self, "Erro", f"Não foi possível mover a demanda:\n{e}")
+            return
+
+        show_toast(self, f"Movida para \"{status.label}\"", kind="success", dark=self._dark)
+        self._refresh_kanban()
+        self._mark_data_changed()
 
     # ── Calendar View ──────────────────────────────────────────────────────────
 
@@ -1677,6 +2464,13 @@ class MainWindow(QMainWindow):
         cal_layout.setContentsMargins(6, 6, 6, 6)
 
         self.calendar_widget = IconCalendarWidget()
+        # Sem isso, os nomes de mês/dia da semana saem do locale "do
+        # sistema" do Qt — que nem sempre resolve pra pt-BR (e pode nem ter
+        # os dados de tradução disponíveis, ex.: num .exe empacotado sem
+        # esses arquivos), aparecendo como texto corrompido tipo "Waysų
+        # 2026" em vez de "Setembro 2026". Fixo aqui, independente do
+        # sistema onde o app rodar (reforça o setDefault global do main.py).
+        self.calendar_widget.setLocale(QLocale(QLocale.Language.Portuguese, QLocale.Country.Brazil))
         self.calendar_widget.setGridVisible(True)
         self.calendar_widget.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
         self.calendar_widget.clicked.connect(self._on_calendar_date_clicked)
@@ -1879,8 +2673,13 @@ class MainWindow(QMainWindow):
 
     # ── Reports View ───────────────────────────────────────────────────────────
 
+    _PERIOD_OPTIONS = [
+        ("today", "Hoje"), ("week", "Esta Semana"), ("month", "Este Mês"),
+        ("year", "Este Ano"), ("all", "Todo o Período"),
+    ]
+
     def _build_reports_view(self):
-        self._hours_period = "month"   # week | month | all
+        self._hours_period = "month"   # today | week | month | year | all
 
         w = QScrollArea()
         w.setWidgetResizable(True)
@@ -1892,40 +2691,64 @@ class MainWindow(QMainWindow):
         v.setSpacing(8)
         v.setContentsMargins(0, 0, 0, 0)
 
-        # ── Filtro de período ─────────────────────────────────────────────────
-        period_row = QHBoxLayout()
-        period_row.setSpacing(6)
-        self._period_btns: dict[str, QPushButton] = {}
-        for key, label in [("week", "Esta Semana"), ("month", "Este Mês"), ("all", "Todo o Período")]:
-            btn = QPushButton(label)
-            btn.setCheckable(True)
-            btn.setChecked(key == self._hours_period)
-            btn.setAutoDefault(False)
-            btn.clicked.connect(lambda _, k=key: self._set_hours_period(k))
-            period_row.addWidget(btn)
-            self._period_btns[key] = btn
-        period_row.addStretch()
-
-        v.addLayout(period_row)
-
         # ── Sumário ───────────────────────────────────────────────────────────
+        # Fica no topo da tela (informação geral, não depende do Gantt estar
+        # visível logo abaixo) — antes vinha DEPOIS do filtro de período, o
+        # que misturava "visão geral" com "controle do gráfico" numa ordem
+        # confusa.
         self._hours_summary_row = QHBoxLayout()
         self._hours_summary_row.setSpacing(8)
         self._hours_summary_widget = QWidget()
         self._hours_summary_widget.setLayout(self._hours_summary_row)
         v.addWidget(self._hours_summary_widget)
 
-        # ── Zoom do gráfico Gantt (precisão para alocar horas arrastando) ──────
-        # Alinhado à direita, imediatamente acima do gráfico.
+        # ── Toolbar do Gantt: período + zoom ────────────────────────────────
+        # Tudo que controla/filtra o gráfico agora fica junto, colado nele —
+        # o filtro de período em especial fazia mais sentido aqui do que lá
+        # em cima, longe do que ele efetivamente filtra. O botão de
+        # "Atividades Avulsas" saiu daqui — agora dá pra fixar essa linha
+        # pelo "+" do Gantt e abrir a tela dela com duplo clique no nome,
+        # então o botão dedicado virou redundante.
         gantt_toolbar = QHBoxLayout()
-        gantt_toolbar.setSpacing(6)
+        gantt_toolbar.setSpacing(8)
 
-        avulsa_btn = QPushButton("  Atividades Avulsas")
-        avulsa_btn.setIcon(qta.icon("fa6s.bolt", color="#F59E0B"))
-        avulsa_btn.setAutoDefault(False)
-        avulsa_btn.setToolTip("Ver, registrar e excluir atividades sem demanda associada")
-        avulsa_btn.clicked.connect(self._open_general_worklog)
-        gantt_toolbar.addWidget(avulsa_btn)
+        # Agrupados num "segmented control" (moldura + botões sem borda
+        # própria) em vez de botões soltos — sem isso ficavam idênticos
+        # entre si mesmo quando um estava selecionado, porque não existe
+        # regra QSS pra QPushButton:checked no resto do app. Um indicador
+        # (_period_indicator) deslizante fica por trás do botão ativo,
+        # dando a impressão do fundo azul "andando" de uma opção pra outra
+        # em vez de trocar de cor num corte seco.
+        period_frame = QFrame()
+        period_frame.setObjectName("period_segment")
+        period_row = QHBoxLayout(period_frame)
+        period_row.setContentsMargins(3, 3, 3, 3)
+        period_row.setSpacing(2)
+
+        # Cor vem do QSS global (#period_indicator em stylesheet.py) em vez
+        # de fixa aqui — assim acompanha o tema claro/escuro no toggle, como
+        # o resto do app.
+        self._period_indicator = QWidget(period_frame)
+        self._period_indicator.setObjectName("period_indicator")
+
+        self._period_btns: dict[str, QPushButton] = {}
+        for key, label in self._PERIOD_OPTIONS:
+            btn = QPushButton(label)
+            btn.setObjectName("period_pill_btn")
+            btn.setCheckable(True)
+            btn.setChecked(key == self._hours_period)
+            btn.setAutoDefault(False)
+            btn.clicked.connect(lambda _, k=key: self._set_hours_period(k))
+            period_row.addWidget(btn)
+            self._period_btns[key] = btn
+        self._period_indicator.lower()   # atrás dos botões (só o texto/hover ficam visíveis por cima)
+        self._period_anim = QPropertyAnimation(self._period_indicator, b"geometry")
+        self._period_anim.setDuration(200)
+        self._period_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # Só tem geometria real depois do primeiro layout — posiciona sem
+        # animar assim que a janela existir de verdade.
+        QTimer.singleShot(0, lambda: self._move_period_indicator(animate=False))
+        gantt_toolbar.addWidget(period_frame)
 
         gantt_toolbar.addStretch()
 
@@ -1963,8 +2786,13 @@ class MainWindow(QMainWindow):
         gs_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         gs_layout.addLayout(gantt_toolbar)
 
-        self._hours_gantt_frame = QWidget()
+        # Card real (borda arredondada + sombra) em vez de um retângulo reto
+        # colado na página — antes era o único bloco grande do app sem esse
+        # tratamento, destoando de StatCards/Kanban/preview/etc.
+        self._hours_gantt_frame = QFrame()
+        self._hours_gantt_frame.setObjectName("card")
         self._hours_gantt_frame.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        apply_card_shadow(self._hours_gantt_frame, blur=14, y_offset=2, alpha=16)
         gs_layout.addWidget(self._hours_gantt_frame)
 
         v.addWidget(gantt_section)
@@ -1977,16 +2805,38 @@ class MainWindow(QMainWindow):
         self._hours_period = period
         for k, btn in self._period_btns.items():
             btn.setChecked(k == period)
+        self._move_period_indicator(animate=True)
         self._refresh_reports()
+
+    def _move_period_indicator(self, animate: bool):
+        """Desliza o retângulo azul (#period_indicator) até o botão de
+        período ativo. `animate=False` é usado só na primeira colocação
+        (logo após a janela existir de verdade) — sem isso a régua
+        "deslizaria" de (0,0) até o botão assim que a tela abrisse."""
+        btn = self._period_btns.get(self._hours_period)
+        if btn is None or not btn.isVisible():
+            return
+        target = btn.geometry()
+        self._period_anim.stop()
+        if animate:
+            self._period_anim.setStartValue(self._period_indicator.geometry())
+            self._period_anim.setEndValue(target)
+            self._period_anim.start()
+        else:
+            self._period_indicator.setGeometry(target)
 
     def _refresh_reports(self):
         from datetime import timedelta
 
         today = date.today()
-        if self._hours_period == "week":
+        if self._hours_period == "today":
+            date_from = today
+        elif self._hours_period == "week":
             date_from = today - timedelta(days=today.weekday())
         elif self._hours_period == "month":
             date_from = today.replace(day=1)
+        elif self._hours_period == "year":
+            date_from = today.replace(month=1, day=1)
         else:
             date_from = None
 
@@ -2004,20 +2854,29 @@ class MainWindow(QMainWindow):
         n_sessions   = len(logs)
         active_days  = len({w.started_at.date() for w in logs})
         avg_h        = total_h / active_days if active_days else 0
+        n_demands    = len({w.demand_id for w in logs if w.demand_id is not None})
+        avulsa_h     = sum(w.duration_seconds for w in logs if w.demand_id is None) / 3600
 
         muted = "#94A3B8" if self._dark else "#64748B"
         bg    = "#1E293B" if self._dark else "#FFFFFF"
         brd   = "#334155" if self._dark else "#E2E8F0"
         for label, value, color in [
-            ("Total de Horas", f"{total_h:.1f}h",  "#3B82F6"),
-            ("Sessões",        str(n_sessions),     "#8B5CF6"),
-            ("Média por Dia",  f"{avg_h:.1f}h",     "#10B981"),
+            ("Total de Horas",    f"{total_h:.1f}h",  "#60A5FA"),
+            ("Sessões",           str(n_sessions),     "#A78BFA"),
+            ("Média por Dia",     f"{avg_h:.1f}h",     "#34D399"),
+            ("Dias com Registro", str(active_days),    "#2DD4BF"),
+            ("Demandas",          str(n_demands),      "#FB923C"),
+            ("Horas Avulsas",     f"{avulsa_h:.1f}h",  "#F472B6"),
         ]:
             card = QFrame()
             card.setFixedHeight(62)
+            # border-top/bottom-left-radius zerados: sem isso a faixa
+            # colorida da esquerda segue a curva do border-radius e vira
+            # um "gancho" tipo colchete "[" em vez de uma faixa reta.
             card.setStyleSheet(
                 f"QFrame {{ background:{bg}; border:1px solid {brd}; "
-                f"border-left: 4px solid {color}; border-radius:8px; }}"
+                f"border-left: 4px solid {color}; border-radius:8px; "
+                f"border-top-left-radius:0px; border-bottom-left-radius:0px; }}"
             )
             cl = QVBoxLayout(card)
             cl.setContentsMargins(12, 8, 12, 8)
@@ -2028,6 +2887,7 @@ class MainWindow(QMainWindow):
             l_val.setStyleSheet(f"font-size:18px; font-weight:700; color:{color}; border:none;")
             cl.addWidget(l_lbl)
             cl.addWidget(l_val)
+            apply_card_shadow(card, blur=10, y_offset=1, alpha=14)
             self._hours_summary_row.addWidget(card)
         self._hours_summary_row.addStretch()
 
@@ -2036,7 +2896,10 @@ class MainWindow(QMainWindow):
         gl = gf.layout()
         if gl is None:
             gl = QVBoxLayout(gf)
-            gl.setContentsMargins(0, 0, 0, 0)
+            # Respiro entre a moldura do card e o conteúdo do próprio Gantt
+            # (que pinta seu próprio fundo/cabeçalho) — sem isso os cantos
+            # retos do canvas furam o border-radius do card por cima dele.
+            gl.setContentsMargins(6, 6, 6, 6)
             gl.setSpacing(0)
             gl.setAlignment(Qt.AlignmentFlag.AlignTop)
         while gl.count():
@@ -2053,11 +2916,15 @@ class MainWindow(QMainWindow):
         gantt = WorklogGanttWidget(
             logs, demands_map, gantt_from, gantt_to, dark=self._dark,
             zoom=self._gantt_zoom, extra_demand_ids=list(self._gantt_pinned),
+            pin_general=self._gantt_general_pinned,
         )
         gantt.log_requested.connect(self._on_gantt_log_requested)
         gantt.demand_pinned.connect(self._on_gantt_demand_pinned)
         gantt.demand_unpinned.connect(self._on_gantt_demand_unpinned)
         gantt.demand_label_clicked.connect(self._on_gantt_demand_label_clicked)
+        gantt.general_pinned.connect(self._on_gantt_general_pinned)
+        gantt.general_unpinned.connect(self._on_gantt_general_unpinned)
+        gantt.general_label_clicked.connect(self._open_general_worklog)
         gantt.log_edit_requested.connect(self._on_gantt_log_edit_requested)
         gl.addWidget(gantt)
 
@@ -2102,12 +2969,14 @@ class MainWindow(QMainWindow):
             duration_seconds=duration, manual=True, category=category, note=note,
         )
         self._refresh_reports()
+        self._mark_data_changed()
         h, m = duration // 3600, (duration % 3600) // 60
         raw = int((end - start).total_seconds())
         deducted = raw - duration
         suffix = f" (almoço -{deducted // 60}min descontado)" if deducted > 0 else ""
         dur_str = f"{h}h{m:02d}min" if h else f"{m}min"
         self.statusBar().showMessage(f"Apontamento registrado: {dur_str}{suffix}", 4000)
+        show_toast(self, f"Apontamento registrado: {dur_str}{suffix}", kind="success", dark=self._dark)
 
     def _prompt_avulsa_details(self, start, end):
         """Pede categoria (editável, texto livre) e descrição para uma atividade
@@ -2207,6 +3076,14 @@ class MainWindow(QMainWindow):
         self._gantt_pinned.discard(demand_id)
         self._refresh_reports()
 
+    def _on_gantt_general_pinned(self):
+        self._gantt_general_pinned = True
+        self._refresh_reports()
+
+    def _on_gantt_general_unpinned(self):
+        self._gantt_general_pinned = False
+        self._refresh_reports()
+
     def _gantt_zoom_in(self):
         self._gantt_zoom = min(3.0, round(self._gantt_zoom * 1.25, 3))
         self._gantt_zoom_lbl.setText(f"{int(self._gantt_zoom * 100)}%")
@@ -2219,13 +3096,13 @@ class MainWindow(QMainWindow):
 
     def _open_general_worklog(self):
         dlg = GeneralWorkLogDialog(self._uc, dark=self._dark, parent=self)
-        dlg.log_added.connect(self._refresh_reports)
+        dlg.log_added.connect(lambda: (self._refresh_reports(), self._mark_data_changed()))
         dlg.show()
 
     def _on_gantt_log_edit_requested(self, worklog):
         dlg = EditWorkLogDialog(self._uc, worklog, dark=self._dark, parent=self)
-        dlg.saved.connect(self._refresh_reports)
-        dlg.deleted.connect(self._refresh_reports)
+        dlg.saved.connect(lambda: (self._refresh_reports(), self._mark_data_changed()))
+        dlg.deleted.connect(lambda: (self._refresh_reports(), self._mark_data_changed()))
         dlg.exec()
 
     # ── Planning View (capacidade/carga de horas por semana) ───────────────────
@@ -2326,6 +3203,7 @@ class MainWindow(QMainWindow):
         self._planning_flush_timer.start()
 
         self._refresh_planning()
+        self._mark_data_changed()
 
     def _flush_planning_history(self):
         """Grava 1 entrada de histórico consolidando as mudanças acumuladas
@@ -2350,11 +3228,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Sugestão indisponível", str(exc))
             return
         self._refresh_planning()
+        self._mark_data_changed()
 
     def _on_planning_clear(self, demand_id: int):
         self._flush_planning_history()
         self._uc.clear_allocation(demand_id)
         self._refresh_planning()
+        self._mark_data_changed()
 
     def _on_planning_estimate_changed(self, demand_id: int, new_value: float):
         self._flush_planning_history()
@@ -2363,6 +3243,7 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Estimativa inválida", str(exc))
         self._refresh_planning()
+        self._mark_data_changed()
 
     def _check_missing_hours(self):
         """Avisa se o dia útil anterior teve menos horas do que o expediente (8h líquidas)."""
@@ -2488,7 +3369,18 @@ class MainWindow(QMainWindow):
         splitter.setSizes([264, 900])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        outer_v.addWidget(splitter, 1)
+
+        # Envolve o par índice+conteúdo num card com sombra — antes o
+        # splitter ficava direto contra o fundo da página, sem nenhuma
+        # borda/elevação separando essa área do resto (mesmo tratamento já
+        # dado ao card do Gantt em Horas e à árvore de Arquivos).
+        kb_card = QFrame()
+        kb_card.setObjectName("card")
+        kb_card_layout = QVBoxLayout(kb_card)
+        kb_card_layout.setContentsMargins(1, 1, 1, 1)
+        kb_card_layout.addWidget(splitter)
+        apply_card_shadow(kb_card, blur=14, y_offset=2, alpha=16)
+        outer_v.addWidget(kb_card, 1)
 
         self._kb_selected_id = None
         self._kb_content = None  # current content widget in right panel
@@ -2832,6 +3724,13 @@ class MainWindow(QMainWindow):
     def _show_view(self, view_key: str):
         if self._current_view == "planning" and view_key != "planning":
             self._flush_planning_history()
+        if self._current_view == "demands" and view_key != "demands":
+            # Cancela qualquer fade pendente/em andamento ao sair da aba.
+            self._demands_fade_debounce.stop()
+            if self._demands_fade_anim is not None:
+                self._demands_fade_anim.stop()
+                self._demands_fade_anim = None
+            self._demands_fade_overlay.hide()
         for demand_id, frame in list(self._detail_windows.items()):
             try:
                 if frame.isVisible():
@@ -2843,11 +3742,20 @@ class MainWindow(QMainWindow):
 
         for k, v in self._views.items():
             v.setVisible(k == view_key)
+        if view_key == "reports":
+            # Reposiciona sem animar (não é uma troca de período, é só a
+            # aba aparecendo) — cobre tanto a primeira vez que a aba é
+            # aberta na sessão (antes disso o botão nunca teve geometria
+            # real) quanto o caso raro de o layout ter mudado enquanto a
+            # aba estava escondida.
+            QTimer.singleShot(0, lambda: self._move_period_indicator(animate=False))
 
         for k, btn in self._nav_buttons.items():
             btn.setProperty("active", k == view_key)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        for k, wrap in self._nav_wrappers.items():
+            wrap.set_active(k == view_key)
         self._refresh_nav_icons()
 
         titles = {
@@ -2860,7 +3768,17 @@ class MainWindow(QMainWindow):
             "knowledge": "Base de Conhecimento",
         }
         self.page_title.setText(titles.get(view_key, ""))
-        self._refresh_view(view_key)
+        # Só refaz o conteúdo se essa aba nunca foi carregada ainda, ou se
+        # ficou "suja" (algo mudou enquanto o usuário estava em outra aba
+        # e o refresh em segundo plano ainda não chegou nela — ver
+        # _mark_data_changed) — senão, o conteúdo já está em dia (foi
+        # montado no pré-carregamento inicial ou atualizado em segundo
+        # plano depois da última mudança) e a troca de aba é só
+        # mostrar/esconder, instantânea. Antes, TODA troca de aba refazia
+        # o conteúdo do zero, e dava pra notar a lista "recarregando" toda
+        # vez que se voltava pra ela.
+        if view_key not in self._views_loaded or view_key in self._views_dirty:
+            self._refresh_view(view_key)
 
     def _refresh_view(self, view_key: str = None):
         key = view_key or self._current_view
@@ -2870,13 +3788,75 @@ class MainWindow(QMainWindow):
         elif key == "planning": self._refresh_planning()
         elif key == "reports":  self._refresh_reports()
         elif key == "knowledge":self._refresh_knowledge()
+        self._views_loaded.add(key)
+        self._views_dirty.discard(key)
         self._refresh_alert_count()
+
+    def _mark_data_changed(self):
+        """Chamado sempre que alguma criação/edição/exclusão acontece (nova
+        demanda, apontamento de horas, ajuste de planejamento, milestone,
+        etc.) — em vez de só atualizar a aba que está na tela agora
+        (quem chamou isso já cuidou disso separadamente, com seu próprio
+        _refresh_view/_refresh_X síncrono, pra reagir na hora), marca
+        TODAS AS OUTRAS abas como desatualizadas e agenda uma atualização
+        delas em segundo plano — assim, quando o usuário for trocar de
+        aba mais tarde, ela já está em dia, sem precisar recarregar na
+        hora do clique (o objetivo original desse mecanismo).
+
+        Calendário fica de fora do rastreio (não passa por _refresh_view —
+        tem seu próprio refresh, chamado direto por quem edita
+        milestone/lembrete) mas os marcadores são atualizados aqui do
+        mesmo jeito, por garantia (idempotente, barato).
+
+        Debounced: chamadas rápidas em sequência (ex.: arrastar pra
+        ajustar horas no planejamento, gerando vários eventos seguidos)
+        só disparam UM ciclo de atualização em segundo plano, depois que
+        as mudanças pararem por 400ms — não uma leva inteira por evento."""
+        for key in ("dashboard", "demands", "kanban", "reports", "planning", "knowledge"):
+            if key != self._current_view:
+                self._views_dirty.add(key)
+        try:
+            self._refresh_calendar_marks()
+        except RuntimeError:
+            pass
+        self._bg_refresh_timer.start()
+
+    def _refresh_dirty_views_in_background(self):
+        """Processa self._views_dirty aos poucos (uma aba de cada vez, com
+        um respiro entre elas, pra não competir tudo junto pelo
+        processamento e travar o app bem na hora que o usuário fez a
+        ação). Se o usuário trocar pra uma dessas abas antes da vez dela
+        chegar aqui, _show_view já cuidou dela na hora e tirou a marca de
+        'suja' — o laço relê self._views_dirty A CADA passo (não uma lista
+        fixa tirada no início) — se alguma aba for suja de novo NO MEIO do
+        processamento (ex.: trocar de tema bem nessa hora), ela ainda é
+        pega antes do laço parar, em vez de ficar 'presa suja' até a
+        próxima mudança de dado vir reativar tudo."""
+        order = ["dashboard", "demands", "kanban", "reports", "planning", "knowledge"]
+
+        def _run_next():
+            remaining = [k for k in order if k in self._views_dirty]
+            if not remaining:
+                return
+            key = remaining[0]
+            try:
+                self._refresh_view(key)   # já tira de _views_dirty, se der certo
+            except RuntimeError:
+                return  # janela já foi fechada nesse meio tempo
+            except Exception:
+                logger.exception("Falha ao atualizar aba '%s' em segundo plano", key)
+                self._views_dirty.discard(key)  # não trava pra sempre numa aba que sempre falha
+            QTimer.singleShot(250, _run_next)
+
+        _run_next()
 
     def _refresh_alert_count(self):
         alerts = self._uc.get_alerts()
         due    = self._uc.get_due_reminders()
         n = len(alerts) + len(due)
-        self.alert_btn.setText(f"   {n} Alerta{'s' if n != 1 else ''}")
+        self._apply_btn_text(self.alert_btn, f"   {n} Alerta{'s' if n != 1 else ''}")
+        if self._sidebar_collapsed:
+            self.alert_btn.setToolTip(self.alert_btn.property("_full_text").strip())
         self.alert_btn.setStyleSheet(
             "background: #FEE2E2; color: #DC2626; font-weight: 600;" if n > 0 else ""
         )
@@ -2902,7 +3882,9 @@ class MainWindow(QMainWindow):
             if self._fs:
                 self._fs.demand_root(d.id, d.title)   # cria pasta imediatamente
             self._refresh_view()
+            self._mark_data_changed()
             self.statusBar().showMessage("Demanda criada com sucesso!", 3000)
+            show_toast(self, "Demanda criada com sucesso!", kind="success", dark=self._dark)
 
     def _restore_open_demands(self):
         """Reabre as demandas que estavam abertas (janela flutuante ou
@@ -2947,8 +3929,8 @@ class MainWindow(QMainWindow):
             full, self._uc, self._fs, self._ai, self._dark,
             parent=None
         )
-        dlg.demand_updated.connect(lambda d: self._refresh_view())
-        dlg.demand_deleted.connect(lambda id: (self._uc.delete(id), self._refresh_view()))
+        dlg.demand_updated.connect(lambda d: (self._refresh_view(), self._mark_data_changed()))
+        dlg.demand_deleted.connect(lambda id: (self._uc.delete(id), self._refresh_view(), self._mark_data_changed()))
         dlg.edit_requested.connect(self._open_edit_demand)
         dlg.calendar_refresh.connect(self._refresh_calendar_marks)
 
@@ -2967,8 +3949,6 @@ class MainWindow(QMainWindow):
         frame = _DemandFrame(demand.id, demand.title, dlg, self._dark, parent=self.content_area)
         frame.closed.connect(self._on_frame_closed)
         frame.minimized.connect(self._on_frame_minimized)
-        frame.resize(w, h)
-        frame.move(x, y)
         frame._original_geom = (x, y, w, h)
         self._detail_windows[demand.id] = frame
 
@@ -2978,9 +3958,13 @@ class MainWindow(QMainWindow):
             # chega a aparecer, vai direto pra pílula. Sem isso, dava pra ver
             # a janela inteira abrir e só depois encolher, mesmo ela nunca
             # tendo sido de fato "aberta" pelo usuário nessa sessão.
+            frame.resize(w, h)
+            frame.move(x, y)
             frame._pre_minimize_geom = frame.geometry()
             self._add_demand_pill(demand.id, frame._title)
         else:
+            frame.resize(w, h)
+            frame.move(x, y)
             frame.show()
             frame.raise_()
 
@@ -3166,14 +4150,16 @@ class MainWindow(QMainWindow):
                 except RuntimeError:
                     pass
             self._refresh_view()
+            self._mark_data_changed()
             self.statusBar().showMessage("Demanda atualizada!", 3000)
+            show_toast(self, "Demanda atualizada!", kind="success", dark=self._dark)
 
     def _open_worklog_dialog(self, demand_id: int):
         demand = self._uc.get(demand_id)
         if not demand:
             return
         dlg = WorkLogDialog(demand, self._uc, self._dark, parent=self)
-        dlg.logs_changed.connect(self._refresh_view)
+        dlg.logs_changed.connect(lambda: (self._refresh_view(), self._mark_data_changed()))
         dlg.show()
 
     def _show_alerts(self):
@@ -3283,12 +4269,13 @@ class MainWindow(QMainWindow):
                 pass
         self._refresh_view()
         self._refresh_demand_pills_theme()
-        # Reconstrói sempre Horas e Planejamento — independente da aba ativa,
-        # pois são widgets QPainter com cores hardcoded que precisam ser recriados.
-        if self._current_view != "reports":
-            self._refresh_reports()
-        if self._current_view != "planning":
-            self._refresh_planning()
+        # Todas as abas têm cor calculada e "gravada" nos widgets no
+        # momento em que são montadas (não reagem sozinhas a troca de
+        # tema) — então, além da atual (já refeita acima), as outras
+        # precisam ser marcadas como desatualizadas pra serem refeitas em
+        # segundo plano, senão ficam com as cores do tema antigo até
+        # alguma mudança de dado forçar uma atualização nelas.
+        self._mark_data_changed()
 
     def _refresh_demand_pills_theme(self):
         """As pills de demandas minimizadas (barra de abas com nome+X) têm a
@@ -3306,9 +4293,13 @@ class MainWindow(QMainWindow):
 
     def _refresh_icons(self):
         c = "#94A3B8" if self._dark else "#64748B"
+        self._collapse_btn.setIcon(qta.icon(
+            "fa6s.angles-right" if self._sidebar_collapsed else "fa6s.angles-left", color=c))
         self.alert_btn.setIcon(qta.icon("fa6s.bell", color=c))
         self._theme_btn.setIcon(qta.icon("fa6s.sun" if self._dark else "fa6s.moon", color=c))
-        self._theme_btn.setText("  Tema Claro" if self._dark else "  Tema Escuro")
+        self._apply_btn_text(self._theme_btn, "  Tema Claro" if self._dark else "  Tema Escuro")
+        if self._sidebar_collapsed:
+            self._theme_btn.setToolTip(self._theme_btn.property("_full_text").strip())
         self._assist_btn.setIcon(qta.icon("fa6s.robot", color=c))
         self._new_btn.setIcon(qta.icon("fa6s.plus", color="#FFFFFF"))
         if hasattr(self, "_export_pdf_btn"):
@@ -3450,6 +4441,9 @@ class MainWindow(QMainWindow):
         self.page_subtitle.setText(_format_date_pt(today))
         self._refresh_calendar_marks()
         self._refresh_view()
+        # A virada do dia muda coisas calculadas por data em TODAS as abas
+        # (atrasada, inativa, etc.), não só na atual.
+        self._mark_data_changed()
 
     def _maybe_check_missing_hours(self):
         """Mostra o aviso de horas não registradas no dia útil anterior — uma
@@ -3474,3 +4468,25 @@ class MainWindow(QMainWindow):
         # Windows) serializa/desserializa listas de int.
         _s.setValue("open_demands", json.dumps(list(self._detail_windows.keys())))
         event.accept()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # No Windows, a transição maximizado <-> restaurado às vezes não
+        # repinta o conteúdo por conta própria (sobretudo dentro de um
+        # QScrollArea, caso do Dashboard) — fica com o layout do tamanho
+        # anterior "grudado" até algum outro evento (trocar de aba, rolar,
+        # redimensionar de novo) forçar a atualização. QTimer.singleShot(0,
+        # ...) força esse relayout/repaint logo depois que o próprio evento
+        # de mudança de estado termina de ser processado.
+        if event.type() == QEvent.Type.WindowStateChange:
+            QTimer.singleShot(0, self._force_current_view_relayout)
+
+    def _force_current_view_relayout(self):
+        view = self._views.get(self._current_view)
+        if view is not None:
+            view.updateGeometry()
+            view.update()
+        central = self.centralWidget()
+        if central is not None:
+            central.updateGeometry()
+        self.update()

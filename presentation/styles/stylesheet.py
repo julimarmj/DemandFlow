@@ -83,13 +83,22 @@ def get_stylesheet(dark: bool = False) -> str:
 
     #logo_label {{
         color: {C['text_primary']};
-        font-size: 15px;
+        font-size: 20px;
         font-weight: 700;
     }}
 
     #version_label {{
-        color: {C['text_muted']};
+        color: {'#93C5FD' if dark else '#3B5BA9'};
+        background-color: {'rgba(96,165,250,0.16)' if dark else 'rgba(96,165,250,0.14)'};
         font-size: 10px;
+        font-weight: 700;
+        border-radius: 4px;
+        padding: 0px 4px;
+    }}
+
+    /* Separa as pílulas de demandas fixadas dos botões de ação no topbar. */
+    #topbar_pills_sep {{
+        color: {C['border']};
     }}
 
     /* ── Nav Buttons ─────────────────────────── */
@@ -110,6 +119,44 @@ def get_stylesheet(dark: bool = False) -> str:
         background-color: {C['nav_active_bg']};
         color: {C['nav_active_fg']};
         font-weight: 600;
+        border-left: 3px solid {C['accent']};
+        padding-left: 11px;
+        /* Cantos da esquerda retos: sem isso a faixa de destaque segue a
+           curva do border-radius: 8px acima e vira um "gancho" tipo
+           colchete "[" em vez de uma faixa reta (mesmo ajuste já feito
+           nos cards — StatCard, DemandListItem, KanbanCard etc.). */
+        border-top-left-radius: 0px;
+        border-bottom-left-radius: 0px;
+    }}
+    /* Sidebar retraída: sem texto, então zera o padding lateral (senão o
+       ícone fica jogado pra um lado em vez de centralizado) — declarado
+       DEPOIS de [active="true"] de propósito, pra vencer o padding-left
+       dele quando os dois se aplicam ao mesmo botão (item ativo + retraída),
+       mantendo só a faixa de destaque na borda. */
+    QPushButton#nav_btn[collapsed="true"] {{
+        padding-left: 0px;
+        padding-right: 0px;
+        text-align: center;
+    }}
+
+    /* ── Sidebar: Assistente IA / Alertas / Tema ────────────────────── */
+    QPushButton#sidebar_action_btn {{
+        background-color: {C['bg_tertiary']};
+        border: 1px solid {C['border']};
+        border-radius: 8px;
+        padding: 8px 16px;
+        color: {C['text_secondary']};
+        font-weight: 600;
+        font-size: 13px;
+        text-align: left;
+    }}
+    QPushButton#sidebar_action_btn:hover {{
+        background-color: {C['border']};
+    }}
+    QPushButton#sidebar_action_btn[collapsed="true"] {{
+        padding-left: 0px;
+        padding-right: 0px;
+        text-align: center;
     }}
 
     /* ── Top Bar ─────────────────────────────── */
@@ -172,6 +219,18 @@ def get_stylesheet(dark: bool = False) -> str:
         border-radius: 5px;
     }}
     QComboBox#font_size_combo::drop-down {{
+        border: none;
+        width: 18px;
+        border-top-right-radius: 5px;
+        border-bottom-right-radius: 5px;
+    }}
+    QComboBox#note_style_combo {{
+        min-width: 0px;
+        padding: 2px 2px 2px 8px;
+        font-size: 12px;
+        border-radius: 5px;
+    }}
+    QComboBox#note_style_combo::drop-down {{
         border: none;
         width: 18px;
         border-top-right-radius: 5px;
@@ -245,6 +304,37 @@ def get_stylesheet(dark: bool = False) -> str:
         padding: 9px 17px;
     }}
     QPushButton#btn_primary:hover {{ background-color: {C['accent_hover']}; }}
+    QPushButton#btn_primary:pressed {{ background-color: {'#1D4ED8' if not dark else '#3B82F6'}; }}
+
+    /* ── Segmented control (filtro de período em Horas) ────────── */
+    QFrame#period_segment {{
+        background-color: {C['bg_tertiary']};
+        border: 1px solid {C['border']};
+        border-radius: 10px;
+    }}
+    QPushButton#period_pill_btn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 7px;
+        padding: 7px 14px;
+        color: {C['text_secondary']};
+        font-weight: 600;
+        font-size: 12px;
+    }}
+    QPushButton#period_pill_btn:hover {{
+        background-color: {C['border']};
+        color: {C['text_primary']};
+    }}
+    /* Sem fundo próprio no :checked — quem pinta é o #period_indicator
+       deslizante por trás (ver _move_period_indicator em main_window.py). */
+    QPushButton#period_pill_btn:checked {{
+        background-color: transparent;
+        color: #FFFFFF;
+    }}
+    QWidget#period_indicator {{
+        background-color: {C['accent']};
+        border-radius: 7px;
+    }}
 
     QPushButton#btn_danger {{
         background-color: {C['danger']};
@@ -252,12 +342,15 @@ def get_stylesheet(dark: bool = False) -> str:
         color: #FFFFFF;
     }}
     QPushButton#btn_danger:hover {{ background-color: #B91C1C; }}
+    QPushButton#btn_danger:pressed {{ background-color: #991B1B; }}
 
     QPushButton#btn_success {{
         background-color: {C['success']};
         border: none;
         color: #FFFFFF;
     }}
+    QPushButton#btn_success:hover {{ background-color: {'#047857' if not dark else '#059669'}; }}
+    QPushButton#btn_success:pressed {{ background-color: #065F46; }}
 
     /* ── Scroll Bars ─────────────────────────── */
     QScrollBar:vertical {{
@@ -455,7 +548,7 @@ def get_stylesheet(dark: bool = False) -> str:
 
     QLabel#kanban_overdue {{
         background-color: {C['critical_bg']};
-        color: {C['danger']};
+        color: #F87171;
         border-radius: 6px;
         padding: 2px 6px;
         font-size: 10px;
@@ -497,6 +590,9 @@ def get_stylesheet(dark: bool = False) -> str:
     QPushButton#btn_icon:hover {{
         background-color: {C['bg_tertiary']};
     }}
+    QPushButton#btn_icon:pressed {{
+        background-color: {C['border']};
+    }}
     QPushButton#btn_icon_danger {{
         background: transparent;
         border: none;
@@ -507,6 +603,9 @@ def get_stylesheet(dark: bool = False) -> str:
     }}
     QPushButton#btn_icon_danger:hover {{
         background-color: {C['critical_bg']};
+    }}
+    QPushButton#btn_icon_danger:pressed {{
+        background-color: {'#FCA5A5' if not dark else '#7F1D1D'};
     }}
 
     /* ── Chip Buttons ────────────────────────────────────────────────────── */
@@ -521,6 +620,10 @@ def get_stylesheet(dark: bool = False) -> str:
     }}
     QPushButton#btn_chip:hover {{
         background-color: {C['accent']};
+        color: #FFFFFF;
+    }}
+    QPushButton#btn_chip:pressed {{
+        background-color: {C['accent_hover']};
         color: #FFFFFF;
     }}
 
@@ -551,6 +654,7 @@ def get_stylesheet(dark: bool = False) -> str:
         font-size: 13px;
     }}
     QPushButton#btn_secondary:hover {{ background-color: {C['border']}; }}
+    QPushButton#btn_secondary:pressed {{ background-color: {'#94A3B8' if not dark else '#475569'}; }}
 
     /* ── Warning Config Banner ───────────────────────────────────────────── */
     QFrame#config_banner_warning {{

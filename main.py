@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import Qt, QSettings
+from PyQt6.QtCore import Qt, QSettings, QLocale
 from PyQt6.QtGui import QFont, QIcon
 
 from infrastructure.services.logging_service import setup_logging
@@ -23,6 +23,12 @@ from infrastructure.services.ai_service import create_ai_service
 
 def main():
     setup_logging()
+    # Locale padrão da aplicação inteira — sem isso, widgets nativos do Qt
+    # que formatam data (ex.: nomes de mês/dia da semana do QCalendarWidget
+    # em Calendário) caem no locale "do sistema" detectado pelo Qt, que nem
+    # sempre resolve pra pt-BR e pode faltar dados de tradução (comum num
+    # .exe empacotado), resultando em texto corrompido em vez do nome real.
+    QLocale.setDefault(QLocale(QLocale.Language.Portuguese, QLocale.Country.Brazil))
     app = QApplication(sys.argv)
     app.setOrganizationName("DemandFlow")
     app.setApplicationName("App")
@@ -31,7 +37,8 @@ def main():
 
     # Ícone do app (janela/barra de tarefas)
     base_dir = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-    app.setWindowIcon(QIcon(str(base_dir / "resources" / "icon.ico")))
+    app.setWindowIcon(QIcon(str(base_dir / "resources" /
+     "icon.ico")))
 
     # Font padrão
     font = QFont("Segoe UI", 10)
