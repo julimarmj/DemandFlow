@@ -6,16 +6,21 @@ import html as _html
 
 import qtawesome as qta
 from PyQt6.QtWidgets import (
-    QWidget, QFrame, QHBoxLayout, QVBoxLayout,
+    QWidget, QFrame, QHBoxLayout, QVBoxLayout, QGridLayout,
     QPushButton, QComboBox, QColorDialog, QLabel,
     QApplication, QFileDialog, QLineEdit, QGraphicsDropShadowEffect,
     QListWidget, QListWidgetItem, QSplitter, QScrollBar, QTextEdit,
+    QDialog, QSpinBox, QMenu,
 )
 from PyQt6.QtGui import (
     QTextCharFormat, QTextListFormat, QColor, QFont, QTextCursor,
-    QPainter, QBitmap, QTextBlockFormat, QFontMetrics,
+    QPainter, QBitmap, QTextBlockFormat, QFontMetrics, QBrush,
+    QTextTableFormat, QTextFrameFormat,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint, QEvent, QSize
+from PyQt6.QtCore import (
+    Qt, QTimer, pyqtSignal, QPoint, QEvent, QSize, QRect,
+    QVariantAnimation, QEasingCurve,
+)
 
 from presentation.widgets.spell_check import SpellCheckTextEdit
 
@@ -26,12 +31,17 @@ _HEADING_STYLES = {1: (22, 14, 6), 2: (16, 10, 4), 3: (13, 8, 2)}
 # ── Toolbar de formatação ─────────────────────────────────────────────────────
 
 class _Sep(QFrame):
-    """Separador vertical compacto."""
-    def __init__(self, parent=None):
+    """Separador vertical entre grupos da toolbar — cor adaptada ao tema
+    (antes era um cinza fixo que, no escuro, saía IDÊNTICO à cor dos
+    ícones ao redor, sumindo como divisória) e com uma margem horizontal
+    própria, dando mais respiro entre os grupos sem precisar espaçar os
+    botões DENTRO de um mesmo grupo."""
+    def __init__(self, dark: bool = False, parent=None):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setFixedWidth(2)
-        self.setStyleSheet("background-color: #94A3B8; margin: 3px 0;")
+        self.setFixedWidth(1)
+        color = "#334155" if dark else "#E2E8F0"
+        self.setStyleSheet(f"background-color: {color}; margin: 5px 6px;")
 
 
 class _ToolBtn(QPushButton):
@@ -54,24 +64,147 @@ class _ToolBtn(QPushButton):
         """)
 
 
-class _TextBtn(QPushButton):
-    """Botão da toolbar com texto em vez de ícone (ex.: H1, H2, H3, ¶)."""
-    def __init__(self, text: str, tooltip: str, checkable=False, dark=False, parent=None):
-        super().__init__(text, parent)
-        hover_bg   = "#1E3A5F" if dark else "#E2E8F0"
-        checked_bg = "#1E3A5F" if dark else "#DBEAFE"
-        self.setToolTip(tooltip)
-        self.setFixedSize(28, 28)
-        self.setCheckable(checkable)
-        self.setAutoDefault(False)
-        self.setStyleSheet(f"""
+class _ColorSwatchPopup(QWidget):
+    """Paleta rápida de cores + "Mais cores..." — some ao clicar na seta ao
+    lado dos botões de cor do texto/destaque, em vez de abrir direto o
+    seletor completo (QColorDialog), que agora só aparece se a paleta
+    rápida não tiver a cor desejada."""
+    color_picked          = pyqtSignal(QColor)
+    more_colors_requested = pyqtSignal()
+
+    def __init__(self, colors: list, dark: bool, parent=None):
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        bg  = "#1E293B" if dark else "#FFFFFF"
+        brd = "#334155" if dark else "#E2E8F0"
+        self.setStyleSheet(f"QWidget {{ background:{bg}; border:1px solid {brd}; border-radius:8px; }}")
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(8)
+
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        cols = 6
+        for i, c in enumerate(colors):
+            btn = QPushButton()
+            btn.setFixedSize(22, 22)
+            btn.setAutoDefault(False)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(c)
+            btn.setStyleSheet(
+                f"QPushButton {{ background:{c}; border:1px solid rgba(100,116,139,90); border-radius:4px; }}"
+                f"QPushButton:hover {{ border:2px solid #3B82F6; }}"
+            )
+            btn.clicked.connect(lambda _, col=c: self._pick(QColor(col)))
+            grid.addWidget(btn, i // cols, i % cols)
+        v.addLayout(grid)
+
+        more_btn = QPushButton("Mais cores...")
+        more_btn.setAutoDefault(False)
+        more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        fg = "#94A3B8" if dark else "#3B82F6"
+        more_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; border: none; border-radius: 5px;
-                font-size: 11px; font-weight: 700; padding: 0;
+                background:transparent; border:none; color:{fg};
+                font-size:11px; font-weight:600; text-align:left; padding:2px 0;
+            }}
+            QPushButton:hover {{ text-decoration:underline; }}
+        """)
+        more_btn.clicked.connect(self._more)
+        v.addWidget(more_btn)
+
+    def _pick(self, color: QColor):
+        self.color_picked.emit(color)
+        self.close()
+
+    def _more(self):
+        self.more_colors_requested.emit()
+        self.close()
+
+
+class _ColorSplitButton(QWidget):
+    """Botão principal (aplica a cor atual na seleção com 1 clique) + seta
+    estreita do lado (abre a paleta rápida / "Mais cores..."). Antes, o
+    único jeito de aplicar QUALQUER cor era abrir o QColorDialog toda vez,
+    mesmo pra repetir a última cor usada."""
+    color_applied = pyqtSignal(QColor)   # clique no botão principal
+    color_changed = pyqtSignal(QColor)   # escolhida na paleta ou no "Mais cores..."
+
+    def __init__(self, icon_name: str, tooltip: str, initial_color: QColor,
+                 palette_colors: list, dark: bool = False, parent=None):
+        super().__init__(parent)
+        self._icon_name = icon_name
+        self._color     = initial_color
+        self._palette   = palette_colors
+        self._dark      = dark
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(1)
+
+        self._main_btn = QPushButton()
+        self._main_btn.setFixedSize(24, 28)
+        self._main_btn.setToolTip(tooltip)
+        self._main_btn.setAutoDefault(False)
+        self._main_btn.clicked.connect(lambda: self.color_applied.emit(self._color))
+        row.addWidget(self._main_btn)
+
+        self._arrow_btn = QPushButton()
+        self._arrow_btn.setIcon(qta.icon("fa6s.chevron-down", color="#94A3B8" if dark else "#64748B"))
+        self._arrow_btn.setIconSize(QSize(8, 8))
+        self._arrow_btn.setFixedSize(14, 28)
+        self._arrow_btn.setToolTip("Mais cores")
+        self._arrow_btn.setAutoDefault(False)
+        self._arrow_btn.clicked.connect(self._show_popup)
+        row.addWidget(self._arrow_btn)
+
+        self._apply_style()
+
+    def set_color(self, color: QColor):
+        self._color = color
+        self._apply_style()
+
+    def _apply_style(self):
+        hover_bg = "#334155" if self._dark else "#E2E8F0"
+        self._main_btn.setIcon(qta.icon(self._icon_name, color="#94A3B8" if self._dark else "#475569"))
+        # Faixa colorida embaixo do ícone indica a cor/destaque atual — mesma
+        # ideia do "A_" sublinhado de cor do Word, adaptada pra ícone.
+        self._main_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; border: none;
+                border-bottom: 3px solid {self._color.name()};
+                border-top-left-radius: 5px; border-bottom-left-radius: 0px;
+                padding: 2px;
             }}
             QPushButton:hover {{ background: {hover_bg}; }}
-            QPushButton:checked {{ background: {checked_bg}; border: 1px solid #3B82F6; }}
         """)
+        self._arrow_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; border: none;
+                border-top-right-radius: 5px; border-bottom-right-radius: 5px;
+                padding: 0;
+            }}
+            QPushButton:hover {{ background: {hover_bg}; }}
+        """)
+
+    def _show_popup(self):
+        popup = _ColorSwatchPopup(self._palette, self._dark, parent=self)
+        popup.color_picked.connect(self._on_picked)
+        popup.more_colors_requested.connect(self._open_dialog)
+        pos = self.mapToGlobal(QPoint(0, self.height()))
+        popup.move(pos)
+        popup.show()
+
+    def _open_dialog(self):
+        color = QColorDialog.getColor(self._color, parent=self)
+        if color.isValid():
+            self._on_picked(color)
+
+    def _on_picked(self, color: QColor):
+        self.set_color(color)
+        self.color_changed.emit(color)
+        self.color_applied.emit(color)
 
 
 class _FormattingToolbar(QFrame):
@@ -86,8 +219,36 @@ class _FormattingToolbar(QFrame):
         self.setStyleSheet(f"QFrame {{ background:{bg}; border-bottom:1px solid {brd}; }}")
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 4, 8, 4)
-        row.setSpacing(2)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(3)
+
+        # Estilo de parágrafo (Normal / Título 1/2/3) — primeiro grupo da
+        # barra, igual Google Docs/Word: primeiro decide QUE TIPO de texto
+        # é o bloco atual, só depois como estilizar o texto dentro dele.
+        # Antes eram 4 botões H1/H2/H3/¶ soltos, jogados no FINAL da barra
+        # (depois de inserir/limpar formatação), sem nenhuma lógica de uso.
+        self._style_combo = QComboBox()
+        self._style_combo.setObjectName("note_style_combo")
+        self._style_combo.setFixedWidth(100)
+        self._style_combo.setFixedHeight(26)
+        self._style_combo.addItems(["Normal", "Título 1", "Título 2", "Título 3"])
+        self._style_combo.activated.connect(self._on_style_combo_changed)
+        row.addWidget(self._style_combo)
+
+        # Tamanho de fonte — ao lado do estilo de parágrafo (mesma família
+        # de decisão: "que tipo de texto"), não mais isolado no meio da
+        # barra entre cor/destaque e listas.
+        self._size_combo = QComboBox()
+        self._size_combo.setObjectName("font_size_combo")
+        self._size_combo.setFixedWidth(62)
+        self._size_combo.setFixedHeight(26)
+        for s in ["8","9","10","11","12","14","16","18","20","24","28","32","36","48","72"]:
+            self._size_combo.addItem(s)
+        self._size_combo.setCurrentText("12")
+        self._size_combo.activated.connect(self._change_size)
+        row.addWidget(self._size_combo)
+
+        row.addWidget(_Sep(dark))
 
         # Negrito / Itálico / Sublinhado
         self._bold_btn = _ToolBtn("fa6s.bold", "Negrito (Ctrl+B)", checkable=True, dark=dark)
@@ -100,34 +261,36 @@ class _FormattingToolbar(QFrame):
         for b in (self._bold_btn, self._ital_btn, self._ulin_btn):
             row.addWidget(b)
 
-        row.addWidget(_Sep())
+        row.addWidget(_Sep(dark))
 
-        # Cor do texto
-        self._color_btn = QPushButton()
-        self._color_btn.setFixedSize(28, 28)
-        self._color_btn.setToolTip("Cor do texto")
-        self._color_btn.setAutoDefault(False)
-        self._color_btn.setStyleSheet(
-            "QPushButton { border:2px solid #334155; border-radius:5px; background:#E2E8F0; }"
-            "QPushButton:hover { border-color:#3B82F6; }"
-        )
-        self._color_btn.clicked.connect(self._pick_color)
+        # Cor do texto — botão principal aplica a cor atual direto (1
+        # clique); a seta abre uma paleta rápida + "Mais cores..." (só aí
+        # que o seletor completo ainda aparece). Antes, TODO clique abria
+        # o seletor — mesmo pra repetir a última cor.
+        _TEXT_COLOR_PALETTE = [
+            "#0F172A", "#475569", "#94A3B8", "#FFFFFF",
+            "#F87171", "#FB923C", "#FBBF24", "#34D399",
+            "#2DD4BF", "#60A5FA", "#A78BFA", "#F472B6",
+        ]
+        self._color_btn = _ColorSplitButton(
+            "fa6s.font", "Cor do texto", QColor("#1E293B"), _TEXT_COLOR_PALETTE, dark=dark)
+        self._color_btn.color_applied.connect(self._apply_text_color)
         row.addWidget(self._color_btn)
 
-        row.addWidget(_Sep())
+        # Destaque (marca-texto) — mesmo esquema, só que mexe no fundo
+        # (setTextBackgroundColor) em vez da frente. "Limpar formatação"
+        # já remove isso também, sem precisar de botão separado pra tirar.
+        _HIGHLIGHT_PALETTE = [
+            "#FEF08A", "#BBF7D0", "#BFDBFE", "#FBCFE8",
+            "#FED7AA", "#E9D5FF", "#FECACA", "#E5E7EB",
+        ]
+        self._highlight_btn = _ColorSplitButton(
+            "fa6s.highlighter", "Destacar texto (marca-texto)", QColor("#FEF08A"),
+            _HIGHLIGHT_PALETTE, dark=dark)
+        self._highlight_btn.color_applied.connect(self._apply_highlight_color)
+        row.addWidget(self._highlight_btn)
 
-        # Tamanho de fonte
-        self._size_combo = QComboBox()
-        self._size_combo.setObjectName("font_size_combo")
-        self._size_combo.setFixedWidth(62)
-        self._size_combo.setFixedHeight(26)
-        for s in ["8","9","10","11","12","14","16","18","20","24","28","32","36","48","72"]:
-            self._size_combo.addItem(s)
-        self._size_combo.setCurrentText("12")
-        self._size_combo.activated.connect(self._change_size)
-        row.addWidget(self._size_combo)
-
-        row.addWidget(_Sep())
+        row.addWidget(_Sep(dark))
 
         # Listas
         self._blist_btn = _ToolBtn("fa6s.list-ul", "Lista com marcadores", checkable=True, dark=dark)
@@ -139,7 +302,15 @@ class _FormattingToolbar(QFrame):
         row.addWidget(self._blist_btn)
         row.addWidget(self._nlist_btn)
 
-        row.addWidget(_Sep())
+        # Checklist — não é uma QTextList nativa do Qt (não tem suporte a
+        # caixinha clicável embutido); usa "☐ "/"☑ " como texto literal no
+        # início da linha, e o clique nesse glifo (ver eventFilter em
+        # NotePad) alterna marcado/desmarcado e risca a linha.
+        self._check_btn = _ToolBtn("fa6s.list-check", "Lista de tarefas", dark=dark)
+        self._check_btn.clicked.connect(lambda: self._toggle_checklist())
+        row.addWidget(self._check_btn)
+
+        row.addWidget(_Sep(dark))
 
         # Alinhamento
         self._align_left_btn    = _ToolBtn("fa6s.align-left",    "Alinhar à esquerda", checkable=True, dark=dark)
@@ -156,34 +327,29 @@ class _FormattingToolbar(QFrame):
             btn.clicked.connect(lambda _, a=align: self._set_alignment(a))
             row.addWidget(btn)
 
-        row.addWidget(_Sep())
+        row.addWidget(_Sep(dark))
 
-        # Inserir imagem
-        self._img_btn = _ToolBtn("fa6s.image", "Inserir imagem", dark=dark)
-        self._img_btn.clicked.connect(self._insert_image)
-        row.addWidget(self._img_btn)
+        # Inserir: imagem, link, tabela, bloco de código — agrupados num
+        # único botão com menu (antes eram 4 ícones soltos, com o mesmo
+        # peso visual de negrito/itálico apesar de serem ações bem mais
+        # raras de usar).
+        self._insert_btn = _ToolBtn("fa6s.square-plus", "Inserir (imagem, link, tabela, código)", dark=dark)
+        _ins_ic = "#94A3B8" if dark else "#475569"
+        insert_menu = QMenu(self._insert_btn)
+        insert_menu.addAction(qta.icon("fa6s.image", color=_ins_ic), "Imagem", self._insert_image)
+        insert_menu.addAction(qta.icon("fa6s.link", color=_ins_ic), "Link", self._insert_link)
+        insert_menu.addAction(qta.icon("fa6s.table", color=_ins_ic), "Tabela", self._insert_table)
+        insert_menu.addAction(qta.icon("fa6s.code", color=_ins_ic), "Bloco de código", self._toggle_code_block)
+        self._insert_btn.setMenu(insert_menu)
+        row.addWidget(self._insert_btn)
 
-        row.addWidget(_Sep())
+        row.addWidget(_Sep(dark))
 
         # Limpar formatação (seleção) — volta negrito/itálico/cor/link etc.
         # ao padrão, útil depois de colar texto de outro lugar.
         self._clear_fmt_btn = _ToolBtn("fa6s.eraser", "Limpar formatação da seleção", dark=dark)
         self._clear_fmt_btn.clicked.connect(self._clear_formatting)
         row.addWidget(self._clear_fmt_btn)
-
-        row.addWidget(_Sep())
-
-        # Estilos de título
-        self._h1_btn   = _TextBtn("H1", "Título 1", checkable=True, dark=dark)
-        self._h2_btn   = _TextBtn("H2", "Título 2", checkable=True, dark=dark)
-        self._h3_btn   = _TextBtn("H3", "Título 3", checkable=True, dark=dark)
-        self._para_btn = _TextBtn("¶",  "Parágrafo normal", checkable=True, dark=dark)
-        self._h1_btn.clicked.connect(lambda: self._apply_heading(1))
-        self._h2_btn.clicked.connect(lambda: self._apply_heading(2))
-        self._h3_btn.clicked.connect(lambda: self._apply_heading(3))
-        self._para_btn.clicked.connect(lambda: self._apply_heading(0))
-        for b in (self._h1_btn, self._h2_btn, self._h3_btn, self._para_btn):
-            row.addWidget(b)
 
         row.addStretch()
 
@@ -229,24 +395,24 @@ class _FormattingToolbar(QFrame):
         pos = cursor.selectionStart() if cursor.hasSelection() else max(0, cursor.position() - 1)
         self._sync_format(self._fmt_at_pos(pos))
         state = cursor.block().userState()
-        self._sync_heading_btns(state if state >= 0 else 0)
+        self._sync_style_combo(state if state >= 0 else 0)
 
-    def _sync_heading_btns(self, state: int):
-        self._h1_btn.setChecked(state == 1)
-        self._h2_btn.setChecked(state == 2)
-        self._h3_btn.setChecked(state == 3)
-        self._para_btn.setChecked(state <= 0)
+    def _sync_style_combo(self, state: int):
+        idx = state if 0 <= state <= 3 else 0
+        self._style_combo.blockSignals(True)
+        self._style_combo.setCurrentIndex(idx)
+        self._style_combo.blockSignals(False)
 
     def _sync_format(self, fmt: QTextCharFormat):
         self._bold_btn.setChecked(fmt.fontWeight() >= QFont.Weight.Bold)
         self._ital_btn.setChecked(fmt.fontItalic())
         self._ulin_btn.setChecked(fmt.fontUnderline())
-        color = fmt.foreground().color()
-        if color.isValid():
-            self._color_btn.setStyleSheet(
-                f"QPushButton {{ border:2px solid #334155; border-radius:5px; background:{color.name()}; }}"
-                "QPushButton:hover { border-color:#3B82F6; }"
-            )
+        # O indicador do botão NÃO acompanha a cor do texto embaixo do
+        # cursor — fica fixo na última cor escolhida manualmente, igual o
+        # botão de destaque já fazia. Antes ele "seguia o mouse" (mudava
+        # sozinho conforme o texto por baixo do cursor), o que fazia o
+        # botão nunca representar de forma confiável "qual cor um clique
+        # vai aplicar".
         size = fmt.fontPointSize()
         if size <= 0:
             # texto colado de fontes externas pode usar pixels em vez de pontos
@@ -285,14 +451,11 @@ class _FormattingToolbar(QFrame):
 
     # ── Ações ─────────────────────────────────────────────────────────────────
 
-    def _pick_color(self):
-        color = QColorDialog.getColor(parent=self)
-        if color.isValid():
-            self._editor.setTextColor(color)
-            self._color_btn.setStyleSheet(
-                f"QPushButton {{ border:2px solid #334155; border-radius:5px; background:{color.name()}; }}"
-                "QPushButton:hover { border-color:#3B82F6; }"
-            )
+    def _apply_text_color(self, color: QColor):
+        self._editor.setTextColor(color)
+
+    def _apply_highlight_color(self, color: QColor):
+        self._editor.setTextBackgroundColor(color)
 
     def _change_size(self, _index: int = 0):
         try:
@@ -332,10 +495,13 @@ class _FormattingToolbar(QFrame):
             return
         cursor.setCharFormat(QTextCharFormat())
 
-    def _apply_heading(self, level: int):
+    def _apply_heading(self, level: int, toggle: bool = True):
         cursor = self._editor.textCursor()
-        # Toggle: clicar o mesmo nível novamente vira parágrafo normal
-        if level != 0 and cursor.block().userState() == level:
+        # Toggle: clicar o mesmo nível novamente vira parágrafo normal —
+        # só faz sentido pra um botão que já mostra o estado marcado; o
+        # combo de estilo (ver _on_style_combo_changed) já deixa o nível
+        # explícito na própria seleção, então não alterna sozinho.
+        if toggle and level != 0 and cursor.block().userState() == level:
             level = 0
 
         doc = self._editor.document()
@@ -373,7 +539,11 @@ class _FormattingToolbar(QFrame):
                 break
             block = block.next()
         cursor.endEditBlock()
-        self._sync_heading_btns(level)
+        self._sync_style_combo(level)
+
+    def _on_style_combo_changed(self, idx: int):
+        self._apply_heading(idx, toggle=False)
+        self._editor.setFocus()
 
     def _ai_rewrite(self):
         if not (self._ai_service and self._ai_service.is_configured()):
@@ -486,6 +656,168 @@ class _FormattingToolbar(QFrame):
         )
         if path:
             self._editor.insert_image_from_path(path)
+
+    def _toggle_checklist(self):
+        """Liga/desliga "☐ " no início de cada linha selecionada. Não é uma
+        QTextList nativa — é só o glifo como texto mesmo; o clique nele
+        (ver NotePad._toggle_checkbox_at) alterna pra "☑ " e risca a linha."""
+        cursor = self._editor.textCursor()
+        doc = self._editor.document()
+        first_block = doc.findBlock(cursor.selectionStart())
+        last_block_num = doc.findBlock(cursor.selectionEnd()).blockNumber()
+        turning_on = not first_block.text().startswith(("☐ ", "☑ "))
+
+        cursor.beginEditBlock()
+        block = first_block
+        while block.isValid() and block.blockNumber() <= last_block_num:
+            text = block.text()
+            bc = QTextCursor(block)
+            if turning_on and not text.startswith(("☐ ", "☑ ")):
+                bc.setPosition(block.position())
+                bc.insertText("☐ ")
+            elif not turning_on and text.startswith(("☐ ", "☑ ")):
+                bc.setPosition(block.position())
+                bc.setPosition(block.position() + 2, QTextCursor.MoveMode.KeepAnchor)
+                bc.removeSelectedText()
+            block = block.next()
+        cursor.endEditBlock()
+
+    def _toggle_code_block(self):
+        """Fonte monoespaçada + fundo, linha a linha — útil pra colar SQL/
+        trecho de config sem virar um parágrafo corrido ilegível."""
+        cursor = self._editor.textCursor()
+        doc = self._editor.document()
+        first_block = doc.findBlock(cursor.selectionStart())
+        last_block_num = doc.findBlock(cursor.selectionEnd()).blockNumber()
+        turning_on = first_block.charFormat().font().family() != "Consolas"
+
+        default_font = doc.defaultFont()
+        default_size = default_font.pointSize() if default_font.pointSize() > 0 else 11
+        code_bg = QColor("#1E293B" if self._dark else "#F1F5F9")
+
+        cursor.beginEditBlock()
+        block = first_block
+        while block.isValid() and block.blockNumber() <= last_block_num:
+            char_fmt  = QTextCharFormat()
+            block_fmt = QTextBlockFormat()
+            if turning_on:
+                char_fmt.setFontFamily("Consolas")
+                char_fmt.setFontPointSize(default_size)
+                char_fmt.setBackground(code_bg)
+                block_fmt.setLeftMargin(10)
+                block_fmt.setTopMargin(1)
+                block_fmt.setBottomMargin(1)
+            else:
+                char_fmt.setFontFamily(default_font.family())
+                char_fmt.setFontPointSize(default_size)
+                char_fmt.setBackground(QBrush())
+                block_fmt.setLeftMargin(0)
+
+            bc = QTextCursor(block)
+            bc.setBlockFormat(block_fmt)
+            bc.setBlockCharFormat(char_fmt)
+            bc.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+            bc.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+            bc.mergeCharFormat(char_fmt)
+
+            block = block.next()
+        cursor.endEditBlock()
+
+    def _insert_link(self):
+        cursor = self._editor.textCursor()
+        selected_text = cursor.selectedText()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Inserir link")
+        dlg.setMinimumWidth(360)
+        dlg.setModal(True)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(10)
+
+        v.addWidget(QLabel("Texto"))
+        inp_text = QLineEdit(selected_text)
+        v.addWidget(inp_text)
+
+        v.addWidget(QLabel("URL"))
+        inp_url = QLineEdit()
+        inp_url.setPlaceholderText("https://...")
+        v.addWidget(inp_url)
+
+        btns = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok = QPushButton("Inserir")
+        btn_ok.setObjectName("btn_primary")
+        btn_ok.setAutoDefault(False)
+        btn_ok.clicked.connect(dlg.accept)
+        btns.addStretch()
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        v.addLayout(btns)
+
+        if dlg.exec():
+            url = inp_url.text().strip()
+            if not url:
+                return
+            text = inp_text.text().strip() or url
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor("#3B82F6"))
+            fmt.setFontUnderline(True)
+            fmt.setAnchor(True)
+            fmt.setAnchorHref(url)
+            cursor = self._editor.textCursor()
+            if cursor.hasSelection():
+                cursor.removeSelectedText()
+            cursor.insertText(text, fmt)
+            self._editor.setTextCursor(cursor)
+
+    def _insert_table(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Inserir tabela")
+        dlg.setMinimumWidth(280)
+        dlg.setModal(True)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(10)
+
+        grid = QHBoxLayout()
+        grid.addWidget(QLabel("Linhas"))
+        spin_rows = QSpinBox()
+        spin_rows.setRange(1, 20)
+        spin_rows.setValue(3)
+        grid.addWidget(spin_rows)
+        grid.addSpacing(12)
+        grid.addWidget(QLabel("Colunas"))
+        spin_cols = QSpinBox()
+        spin_cols.setRange(1, 10)
+        spin_cols.setValue(3)
+        grid.addWidget(spin_cols)
+        v.addLayout(grid)
+
+        btns = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok = QPushButton("Inserir")
+        btn_ok.setObjectName("btn_primary")
+        btn_ok.setAutoDefault(False)
+        btn_ok.clicked.connect(dlg.accept)
+        btns.addStretch()
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        v.addLayout(btns)
+
+        if dlg.exec():
+            fmt = QTextTableFormat()
+            fmt.setBorder(1)
+            fmt.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+            fmt.setBorderBrush(QColor("#334155" if self._dark else "#CBD5E1"))
+            fmt.setCellPadding(6)
+            fmt.setCellSpacing(0)
+            cursor = self._editor.textCursor()
+            cursor.insertTable(spin_rows.value(), spin_cols.value(), fmt)
 
 
 # ── Marcadores na scrollbar ──────────────────────────────────────────────────
@@ -623,29 +955,41 @@ class _TocPanel(QFrame):
         self._list = QListWidget()
         self._list.setFrameShape(QFrame.Shape.NoFrame)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Cada linha usa um QLabel como itemWidget (ver _apply_filter) —
+        # nessa combinação o Qt insiste em desenhar uma decoração nativa de
+        # "item atual" por baixo do widget embutido (uma moldura mal
+        # encaixada, sobrando uma tira visível em volta do rótulo) que nem
+        # outline:0 nem focusPolicy(NoFocus) conseguem suprimir de forma
+        # confiável. Em vez de brigar com o estilo nativo, desliga a seleção
+        # embutida de vez (NoSelection) e controla o destaque "na mão":
+        # _set_active_toc_item colore só o QLabel da linha ativa, sem
+        # nenhuma decoração de fundo por trás pra vazar.
+        self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self._active_toc_item: QListWidgetItem = None
         # A quebra em si é feita manualmente em _apply_filter (no máximo 2
         # linhas, com "…" se ainda sobrar texto) — wordWrap fica desligado
         # pra não quebrar de novo por cima e passar de 2 linhas.
         self._list.setWordWrap(False)
-        self._list.itemClicked.connect(
-            lambda item: self.heading_clicked.emit(item.data(Qt.ItemDataRole.UserRole))
-        )
+        self._list.itemClicked.connect(self._on_toc_item_clicked)
         layout.addWidget(self._list, 1)
 
     def _apply_styles(self):
         dark = self._dark
-        bg   = "#1E293B" if dark else "#F8FAFC"
-        brd  = "#334155" if dark else "#E2E8F0"
-        fg   = "#94A3B8" if dark else "#64748B"
-        hov  = "#1E3A5F" if dark else "#E2E8F0"
-        sel  = "#1E3A5F" if dark else "#DBEAFE"
-        selc = "#93C5FD" if dark else "#1D4ED8"
+        # Antes era só 1 tom mais claro que o fundo (#F8FAFC vs. branco do
+        # editor) — quase imperceptível. Um tom mais forte aqui (mesmo
+        # registro usado nas "bandejas" do Kanban) deixa claro onde o
+        # painel termina e o texto começa, sem depender só da linha fina
+        # do splitter (ver _splitter.setStyleSheet em NotePad.__init__).
+        self._bg   = "#18233A" if dark else "#F1F5F9"
+        self._fg   = "#94A3B8" if dark else "#64748B"
+        self._hov  = "#1E3A5F" if dark else "#E2E8F0"
+        self._sel  = "#1E3A5F" if dark else "#DBEAFE"
+        self._selc = "#93C5FD" if dark else "#1D4ED8"
         self.setStyleSheet(f"""
-            QFrame {{ background:{bg}; border-right:1px solid {brd}; }}
-            QListWidget {{ background:{bg}; color:{fg}; border:none; font-size:12px; }}
-            QListWidget::item {{ padding:3px 6px; border-radius:3px; }}
-            QListWidget::item:hover {{ background:{hov}; }}
-            QListWidget::item:selected {{ background:{sel}; color:{selc}; }}
+            QFrame {{ background:{self._bg}; border:none; }}
+            QListWidget {{ background:{self._bg}; border:none; outline:0; }}
+            QListWidget::item {{ border:none; outline:0; }}
         """)
 
     def update_headings(self, doc):
@@ -660,8 +1004,14 @@ class _TocPanel(QFrame):
             block = block.next()
         self._apply_filter(self._search.text())
 
+    def _label_style(self, selected: bool) -> str:
+        bg = self._sel if selected else self._bg
+        fg = self._selc if selected else self._fg
+        return f"QLabel {{ background:{bg}; color:{fg}; border-radius:3px; border:none; padding:3px 6px; }}"
+
     def _apply_filter(self, query: str):
         self._list.clear()
+        self._active_toc_item = None
         q = query.strip().lower()
         for state, text, pos in self._all_headings:
             if q and q not in text.lower():
@@ -677,22 +1027,56 @@ class _TocPanel(QFrame):
             # (o Qt tenta elidir de novo por cima) — usa um QLabel como
             # itemWidget, igual à lista de "Demandas Recentes" do dashboard,
             # que re-elide pro tamanho real toda vez que é redimensionado.
+            # O item em si fica sem seleção nativa (ver setSelectionMode em
+            # __init__) — quem pinta fundo/hover/"ativo" é só o QLabel,
+            # direto, sem depender do delegate do QListWidget.
+            row_h = line_h * 2 + 8
             lbl = QLabel(full_text)
             lbl.setFont(f)
             lbl.setWordWrap(True)
-            lbl.setFixedHeight(line_h * 2 + 4)
+            lbl.setFixedHeight(row_h)
+            lbl.setAutoFillBackground(True)
+            lbl.setStyleSheet(self._label_style(False))
+
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, pos)
+            item.setSizeHint(QSize(0, row_h))
 
             def _elide(event, w=lbl, t=full_text, metrics=fm):
-                avail = max(20, w.width() - 4)
+                avail = max(20, w.width() - 4 - 12)   # desconta o padding:3px 6px
                 w.setText(_elide_two_lines(t, metrics, avail))
                 QLabel.resizeEvent(w, event)
             lbl.resizeEvent = _elide
 
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, pos)
-            item.setSizeHint(QSize(0, line_h * 2 + 8))
+            def _enter(event, w=lbl, it=item):
+                if it is not self._active_toc_item:
+                    w.setStyleSheet(
+                        f"QLabel {{ background:{self._hov}; color:{self._fg}; "
+                        f"border-radius:3px; border:none; padding:3px 6px; }}"
+                    )
+                QLabel.enterEvent(w, event)
+
+            def _leave(event, w=lbl, it=item):
+                if it is not self._active_toc_item:
+                    w.setStyleSheet(self._label_style(False))
+                QLabel.leaveEvent(w, event)
+
+            lbl.enterEvent = _enter
+            lbl.leaveEvent = _leave
+
             self._list.addItem(item)
             self._list.setItemWidget(item, lbl)
+
+    def _on_toc_item_clicked(self, item: QListWidgetItem):
+        if self._active_toc_item is not None:
+            prev_lbl = self._list.itemWidget(self._active_toc_item)
+            if prev_lbl:
+                prev_lbl.setStyleSheet(self._label_style(False))
+        self._active_toc_item = item
+        lbl = self._list.itemWidget(item)
+        if lbl:
+            lbl.setStyleSheet(self._label_style(True))
+        self.heading_clicked.emit(item.data(Qt.ItemDataRole.UserRole))
 
     def _on_search_changed(self, query: str):
         self._apply_filter(query)
@@ -715,6 +1099,14 @@ class _TocPanel(QFrame):
     def set_dark(self, dark: bool):
         self._dark = dark
         self._apply_styles()
+        # _apply_styles só recalcula as cores/QSS do painel — os itens já
+        # criados têm a cor "assada" no próprio QLabel (ver _apply_filter),
+        # então precisam ser repintados um a um pra acompanhar o tema.
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            lbl = self._list.itemWidget(item)
+            if lbl:
+                lbl.setStyleSheet(self._label_style(item is self._active_toc_item))
 
 
 # ── Widget público ────────────────────────────────────────────────────────────
@@ -737,9 +1129,17 @@ class NotePad(QWidget):
         root.setSpacing(0)
 
         self._editor = SpellCheckTextEdit()
+        self._editor.setObjectName("note_editor")
         self._editor.setAcceptRichText(True)
+        self._apply_editor_bg()
         self._apply_bottom_margin()
         self._match_marks = _MatchMarks(self._editor.verticalScrollBar())
+        # Clique no glifo "☐"/"☑" de uma linha de checklist alterna marcado/
+        # desmarcado — via event filter no viewport em vez de sobrescrever
+        # mousePressEvent do SpellCheckTextEdit (usado em vários outros
+        # lugares do app, não só aqui; não queria mudar o comportamento dele
+        # de forma geral só por causa do checklist).
+        self._editor.viewport().installEventFilter(self)
 
         self._toolbar = _FormattingToolbar(self._editor, ai_service, dark)
         root.addWidget(self._toolbar)
@@ -758,7 +1158,11 @@ class NotePad(QWidget):
         self._toc_toggle_btn.setAutoDefault(False)
         self._toc_toggle_btn.clicked.connect(self._toggle_toc)
         self._set_toc_btn_open(True)
-        toc_col_v.addWidget(self._toc_toggle_btn)
+        # AlignTop explícito — sem isso, com o painel de baixo escondido
+        # (índice retraído), o Qt recalcula o layout como se só sobrasse
+        # esse botão sozinho e o centraliza verticalmente na coluna inteira
+        # em vez de deixar ele grudado no topo como fica quando expandido.
+        toc_col_v.addWidget(self._toc_toggle_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         self._toc_panel = _TocPanel(dark=dark)
         self._toc_panel.heading_clicked.connect(self._goto_heading)
@@ -770,14 +1174,20 @@ class NotePad(QWidget):
         self._match_cursors: list[QTextCursor] = []
         self._match_idx = -1
 
-        # Splitter permite arrastar para redimensionar a coluna do índice
+        # Splitter permite arrastar para redimensionar a coluna do índice.
+        # Handle mais grosso e com cor própria (em vez de herdar a linha de
+        # 1px genérica do resto do app) — essa é a única divisória real
+        # entre o índice e o texto, então precisa ficar clara por si só, e
+        # o hover avisa que dá pra arrastar.
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.setChildrenCollapsible(False)
+        self._splitter.setHandleWidth(3)
         self._splitter.addWidget(self._toc_col)
         self._splitter.addWidget(self._editor)
         self._splitter.setSizes([200, 800])
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 1)
+        self._apply_splitter_style()
 
         root.addWidget(self._splitter, 1)
 
@@ -806,32 +1216,83 @@ class NotePad(QWidget):
     def _emit_changed(self):
         self.notes_changed.emit(self._editor.toHtml())
 
+    def eventFilter(self, obj, event):
+        if (obj is self._editor.viewport()
+                and event.type() == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton
+                and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier)):
+            if self._toggle_checkbox_at(event.pos()):
+                return True
+        return super().eventFilter(obj, event)
+
+    def _toggle_checkbox_at(self, pos: QPoint) -> bool:
+        """Clique em cima do glifo "☐"/"☑" no início de uma linha de
+        checklist alterna o estado e risca/desrisca a linha inteira.
+        Retorna True quando o clique foi de fato sobre o glifo (pra o
+        eventFilter engolir o evento; clique no resto da linha continua
+        posicionando o cursor normalmente)."""
+        cursor = self._editor.cursorForPosition(pos)
+        block = cursor.block()
+        text = block.text()
+        if not (text.startswith("☐ ") or text.startswith("☑ ")):
+            return False
+
+        c0 = QTextCursor(block)
+        c0.setPosition(block.position())
+        c1 = QTextCursor(block)
+        c1.setPosition(block.position() + 1)
+        r0 = self._editor.cursorRect(c0)
+        r1 = self._editor.cursorRect(c1)
+        glyph_rect = QRect(r0.left() - 2, r0.top(), max(18, r1.left() - r0.left() + 4), r0.height())
+        if not glyph_rect.contains(pos):
+            return False
+
+        new_char = "☑" if text[0] == "☐" else "☐"
+        glyph = QTextCursor(block)
+        glyph.setPosition(block.position())
+        glyph.setPosition(block.position() + 1, QTextCursor.MoveMode.KeepAnchor)
+        glyph.insertText(new_char)
+
+        line = QTextCursor(block)
+        line.setPosition(block.position())
+        line.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        strike_fmt = QTextCharFormat()
+        strike_fmt.setFontStrikeOut(new_char == "☑")
+        line.mergeCharFormat(strike_fmt)
+        return True
+
     def _set_toc_btn_open(self, open_: bool):
         ic_color = "#94A3B8" if self._dark else "#475569"
+        # Mesmo par de ícones (e mesmo sentido: "angles-left" = recolher
+        # pra esquerda, "angles-right" = expandir de volta) do botão de
+        # retrair a sidebar em main_window.py — antes usava chevron simples
+        # aqui, um ícone diferente pra uma ação idêntica em espírito.
         if open_:
             self._toc_toggle_btn.setIcon(
-                qta.icon("fa6s.chevron-left", color=ic_color))
+                qta.icon("fa6s.angles-left", color=ic_color))
             self._toc_toggle_btn.setText(" Índice")
         else:
             self._toc_toggle_btn.setIcon(
-                qta.icon("fa6s.chevron-right", color=ic_color))
+                qta.icon("fa6s.angles-right", color=ic_color))
             self._toc_toggle_btn.setText("")
         self._apply_toc_toggle_style(open_)
 
     def _apply_toc_toggle_style(self, open_: bool = True):
         dark = self._dark
-        bg  = "#1E293B" if dark else "#F8FAFC"
+        bg  = "#18233A" if dark else "#F1F5F9"
         brd = "#334155" if dark else "#E2E8F0"
         fg  = "#94A3B8" if dark else "#475569"
         hov = "#1E3A5F" if dark else "#E2E8F0"
-        padding = "padding-left:6px;" if open_ else "padding:0;"
-        align   = "left" if open_ else "center"
+        # Sempre à esquerda com o mesmo padding, aberto ou fechado — antes
+        # centralizava quando fechado, então a seta "pulava" de lugar (e
+        # ficava andando sozinha durante a animação, já que o botão vai
+        # encolhendo enquanto ela tenta recentralizar a cada quadro).
         self._toc_toggle_btn.setStyleSheet(f"""
             QPushButton {{
                 background:{bg}; border:none;
-                border-bottom:1px solid {brd}; border-right:1px solid {brd};
+                border-bottom:1px solid {brd};
                 color:{fg}; font-size:11px; font-weight:600;
-                text-align:{align}; {padding}
+                text-align:left; padding-left:6px;
             }}
             QPushButton:hover {{ background:{hov}; }}
         """)
@@ -863,17 +1324,36 @@ class NotePad(QWidget):
 
     def _toggle_toc(self):
         self._toc_open = not self._toc_open
+        # Conteúdo (busca + lista) troca de visível na hora — só a LARGURA
+        # da coluna é que desliza — mesma receita do recolher da sidebar em
+        # main_window.py (_refresh_sidebar_collapsed_state troca o texto
+        # dos botões na hora, só _animate_sidebar_width anima a largura).
         self._toc_panel.setVisible(self._toc_open)
+        self._set_toc_btn_open(self._toc_open)
         sizes = self._splitter.sizes()
-        total = sum(sizes)
         if self._toc_open:
-            w = max(self._toc_open_width, 120)
-            self._splitter.setSizes([w, total - w])
-            self._set_toc_btn_open(True)
+            target = max(self._toc_open_width, 120)
         else:
             self._toc_open_width = sizes[0]  # guarda largura atual
-            self._splitter.setSizes([32, total - 32])
-            self._set_toc_btn_open(False)
+            target = 32
+        self._animate_toc_width(target)
+
+    def _animate_toc_width(self, target: int):
+        if getattr(self, "_toc_width_anim", None) is not None:
+            self._toc_width_anim.stop()
+        anim = QVariantAnimation(self)
+        anim.setDuration(200)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self._splitter.sizes()[0])
+        anim.setEndValue(target)
+        anim.valueChanged.connect(self._set_toc_col_width)
+        self._toc_width_anim = anim
+        anim.start()
+
+    def _set_toc_col_width(self, value):
+        total = sum(self._splitter.sizes())
+        w = int(value)
+        self._splitter.setSizes([w, max(0, total - w)])
 
     def _goto_heading(self, pos: int):
         cursor = self._editor.textCursor()
@@ -931,6 +1411,15 @@ class NotePad(QWidget):
 
     # ── API pública ───────────────────────────────────────────────────────────
 
+    def _apply_editor_bg(self):
+        # QTextEdit global (stylesheet.py) usa bg_secondary — o mesmo tom
+        # recessado do fundo da página, pensado pra caixinhas de input
+        # pequenas. Aqui é a superfície de escrita em si (o "papel"), então
+        # fica mais clara acompanhando o mesmo degrau dos cards (bg_primary)
+        # em vez do fundo mais escuro por trás de tudo.
+        bg = "#1E293B" if self._dark else "#FFFFFF"
+        self._editor.setStyleSheet(f"QTextEdit#note_editor {{ background-color: {bg}; }}")
+
     def _apply_bottom_margin(self):
         line_h = self._editor.fontMetrics().lineSpacing()
         fmt = self._editor.document().rootFrame().frameFormat()
@@ -962,6 +1451,17 @@ class NotePad(QWidget):
         self._toolbar.set_dark(dark)
         self._toc_panel.set_dark(dark)
         self._set_toc_btn_open(self._toc_open)
+        self._apply_splitter_style()
+        self._apply_editor_bg()
+
+    def _apply_splitter_style(self):
+        dark = self._dark
+        handle    = "#475569" if dark else "#CBD5E1"
+        handle_hv = "#60A5FA" if dark else "#3B82F6"
+        self._splitter.setStyleSheet(f"""
+            QSplitter::handle {{ background-color: {handle}; }}
+            QSplitter::handle:hover {{ background-color: {handle_hv}; }}
+        """)
 
     def import_comments(self, comments: list) -> str:
         """Converte lista de Comment em HTML e carrega no editor. Retorna o HTML."""
