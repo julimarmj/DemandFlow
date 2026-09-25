@@ -18,12 +18,26 @@ from PyQt6.QtCore import Qt, QRect, QTimer, pyqtSignal, QSize
 from PyQt6.QtGui import QPainter, QColor, QFont, QPen, QFontMetrics
 
 # ── Paleta de cores das demandas ──────────────────────────────────────────────
+# Tons pastel (registro 400 do Tailwind) em vez das cores 500/600 originais,
+# saturadas demais e "arco-íris" — mesma mudança já feita nas cores de
+# Status/Priority (ver core/domain/entities.py) pra manter o app inteiro no
+# mesmo registro de cor, mais calmo com várias demandas simultâneas no gráfico.
 _PALETTE = [
-    "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6",
-    "#EC4899", "#14B8A6", "#F97316", "#6366F1", "#84CC16",
-    "#06B6D4", "#A855F7", "#22C55E", "#F43F5E", "#EAB308",
+    "#60A5FA", "#34D399", "#FBBF24", "#F87171", "#A78BFA",
+    "#F472B6", "#2DD4BF", "#FB923C", "#818CF8", "#A3E635",
+    "#22D3EE", "#C084FC", "#4ADE80", "#FB7185", "#FACC15",
 ]
 _DOW_PT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
+
+
+def _readable_text_color(bg_hex: str) -> str:
+    """Preto ou branco conforme a luminância do fundo — necessário depois de
+    trocar a paleta pra tons pastel: branco fixo (como era antes, sobre cores
+    500/600 sempre escuras o bastante) fica ilegível em cima de pastéis claros
+    como o amarelo/lima."""
+    c = QColor(bg_hex)
+    luminance = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+    return "#1E293B" if luminance > 150 else "#FFFFFF"
 
 # ── Constantes de layout (compartilhadas pelos dois painéis) ──────────────────
 LABEL_W   = 280
@@ -108,12 +122,14 @@ def _wrap_two_lines(text: str, fm: QFontMetrics, max_width: int) -> str:
 _GENERAL_KEY = object()   # sentinela para atividades avulsas (demand_id=None)
 
 
-def _build_data(logs, extra_demand_ids=None):
+def _build_data(logs, extra_demand_ids=None, pin_general=False):
     """
     Agrupa logs por demand_id. Logs sem demanda (demand_id=None) são
     agrupados juntos sob a chave especial _GENERAL_KEY.
     `extra_demand_ids` adiciona demandas "fixadas" sem nenhum log ainda,
     para permitir alocar a primeira hora via clique e arraste.
+    `pin_general` faz o mesmo para a linha de Atividades Avulsas — fixá-la
+    mesmo sem nenhum apontamento avulso ainda no período.
     """
     order: list = []
     by_demand: dict = {}
@@ -123,6 +139,10 @@ def _build_data(logs, extra_demand_ids=None):
             by_demand[key] = []
             order.append(key)
         by_demand[key].append(log)
+
+    if pin_general and _GENERAL_KEY not in by_demand:
+        by_demand[_GENERAL_KEY] = []
+        order.append(_GENERAL_KEY)
 
     for did in (extra_demand_ids or []):
         if did not in by_demand:
@@ -137,7 +157,7 @@ def _build_data(logs, extra_demand_ids=None):
 class _DemandPickerDialog(QDialog):
     """Busca fuzzy + lista com highlight para escolher demanda não exibida no gráfico."""
 
-    def __init__(self, candidates: list, dark: bool = False, parent=None):
+    def __init__(self, candidates: list, dark: bool = False, parent=None, include_general: bool = False):
         from core.domain.text_match import fuzzy_word_match
         from presentation.widgets.common_widgets import _highlight_html
 
@@ -146,8 +166,13 @@ class _DemandPickerDialog(QDialog):
         self._dark = dark
         self._candidates = sorted(candidates, key=lambda d: d.title.casefold())
         self._selected_id = None
+        # Quando True, oferece "Atividades Avulsas" como primeira opção da
+        # lista — pra permitir fixar a linha de horas sem demanda associada
+        # no gráfico do mesmo jeito que uma demanda comum, mesmo que ainda
+        # não tenha nenhum apontamento registrado.
+        self._include_general = include_general
 
-        self.setWindowTitle("Adicionar demanda ao gráfico")
+        self.setWindowTitle("Adicionar ao gráfico")
         self.setMinimumSize(420, 480)
 
         v = QVBoxLayout(self)
@@ -208,35 +233,27 @@ class _DemandPickerDialog(QDialog):
             bg_row  = "transparent"
             fg_row  = "#E2E8F0" if dark else "#1E293B"
 
-            for d in self._candidates:
-                if not _matches(d):
-                    continue
-
-                row = QFrame()
-                row.setObjectName(f"picker_row_{d.id}")
-                row.setCursor(Qt.CursorShape.PointingHandCursor)
-                row.setStyleSheet(
+            def _unselected_style():
+                return (
                     f"QFrame {{ background: {bg_row}; border-radius: 6px; padding: 2px; }}"
                     f"QFrame:hover {{ background: {'#1E293B' if dark else '#F1F5F9'}; }}"
                 )
 
-                lbl = QLabel(_highlight_html(d.title, query.strip(), dark))
-                lbl.setStyleSheet(f"color: {fg_row}; font-size: 13px; padding: 6px 8px;")
-                lbl.setWordWrap(True)
+            def _add_row(did, label_widget):
+                row = QFrame()
+                row.setCursor(Qt.CursorShape.PointingHandCursor)
+                row.setStyleSheet(_unselected_style())
 
                 rl = QVBoxLayout(row)
                 rl.setContentsMargins(0, 0, 0, 0)
-                rl.addWidget(lbl)
+                rl.addWidget(label_widget)
 
-                def _select(_, did=d.id, r=row, lbl=lbl):
+                def _select(_, did=did, r=row, lbl=label_widget):
                     # Deseleciona anterior
                     for i in range(self._list_layout.count() - 1):
                         w = self._list_layout.itemAt(i).widget()
                         if w:
-                            w.setStyleSheet(
-                                f"QFrame {{ background: {bg_row}; border-radius: 6px; padding: 2px; }}"
-                                f"QFrame:hover {{ background: {'#1E293B' if dark else '#F1F5F9'}; }}"
-                            )
+                            w.setStyleSheet(_unselected_style())
                     r.setStyleSheet(
                         f"QFrame {{ background: {bg_sel}; border-radius: 6px; padding: 2px; }}"
                     )
@@ -245,14 +262,30 @@ class _DemandPickerDialog(QDialog):
                     self.selected = did
                     self._ok_btn.setEnabled(True)
 
-                def _confirm(_, did=d.id):
+                def _confirm(_, did=did):
                     self.selected = did
                     self.accept()
 
                 row.mousePressEvent = _select
                 row.mouseDoubleClickEvent = _confirm
-
                 self._list_layout.insertWidget(self._list_layout.count() - 1, row)
+
+            # "Atividades Avulsas" como primeira opção — só quando ainda não
+            # está no gráfico (senão não haveria o que adicionar).
+            if self._include_general and (not q or "avulsa" in q or "atividade" in q):
+                general_lbl = QLabel("⚡ Atividades Avulsas")
+                general_lbl.setStyleSheet(f"color: {fg_row}; font-size: 13px; font-weight: 600; padding: 6px 8px;")
+                general_lbl.setWordWrap(True)
+                _add_row(_GENERAL_KEY, general_lbl)
+
+            for d in self._candidates:
+                if not _matches(d):
+                    continue
+
+                lbl = QLabel(_highlight_html(d.title, query.strip(), dark))
+                lbl.setStyleSheet(f"color: {fg_row}; font-size: 13px; padding: 6px 8px;")
+                lbl.setWordWrap(True)
+                _add_row(d.id, lbl)
 
         search.textChanged.connect(_rebuild)
         _rebuild("")
@@ -265,6 +298,9 @@ class _LabelPanel(QWidget):
     demand_picked        = pyqtSignal(int)   # demand_id escolhido no seletor "+"
     demand_unpinned      = pyqtSignal(int)   # demand_id removido (linha vazia)
     demand_label_clicked = pyqtSignal(int)   # clique no nome da demanda → abrir detalhes
+    general_picked        = pyqtSignal()     # "Atividades Avulsas" escolhida no seletor "+"
+    general_unpinned      = pyqtSignal()     # linha de Atividades Avulsas (vazia) removida
+    general_label_clicked = pyqtSignal()     # clique no nome "Atividades Avulsas" → abrir tela de avulsas
 
     def __init__(self, demand_order, demand_logs, demands_map, colors, dark, parent=None):
         super().__init__(parent)
@@ -303,12 +339,16 @@ class _LabelPanel(QWidget):
     def _pick_demand(self):
         shown = {d for d in self._order if d is not _GENERAL_KEY}
         candidates = [d for d in self._demands_map.values() if d.id not in shown]
-        if not candidates:
+        include_general = _GENERAL_KEY not in self._order
+        if not candidates and not include_general:
             QMessageBox.information(self, "Sem demandas", "Todas as demandas já estão no gráfico.")
             return
-        dlg = _DemandPickerDialog(candidates, dark=self._dark, parent=self)
+        dlg = _DemandPickerDialog(candidates, dark=self._dark, parent=self, include_general=include_general)
         if dlg.exec() and dlg.selected:
-            self.demand_picked.emit(dlg.selected)
+            if dlg.selected is _GENERAL_KEY:
+                self.general_picked.emit()
+            else:
+                self.demand_picked.emit(dlg.selected)
 
     def paintEvent(self, _e):
         painter = QPainter(self)
@@ -316,8 +356,8 @@ class _LabelPanel(QWidget):
 
         c_hdr1    = "#1E293B" if self._dark else "#E2E8F0"
         c_hdr2    = "#263347" if self._dark else "#F1F5F9"
-        c_row_alt = "#1A2433" if self._dark else "#F8FAFC"
-        c_sep     = "#334155" if self._dark else "#CBD5E1"
+        c_row_alt = "#141C2C" if self._dark else "#F8FAFC"
+        c_sep     = "#334155" if self._dark else "#E2E8F0"
         c_text    = "#E2E8F0" if self._dark else "#1E293B"
         c_hdr_txt = "#F8FAFC" if self._dark else "#1E293B"
 
@@ -340,7 +380,11 @@ class _LabelPanel(QWidget):
         # ── Linhas de demandas ────────────────────────────────────────────────
         for ri, did in enumerate(self._order):
             y = HEADER_H + ri * ROW_H
-            is_empty = did is not _GENERAL_KEY and not self._logs.get(did)
+            # "Atividades Avulsas" também pode estar fixada sem nenhum
+            # apontamento ainda (ver _pick_demand/general_picked) — mesmo
+            # tratamento de linha vazia (marca "×" pra desfixar) que uma
+            # demanda comum pinada recebe.
+            is_empty = not self._logs.get(did)
 
             if ri % 2 == 0:
                 painter.fillRect(0, y, LABEL_W, ROW_H, QColor(c_row_alt))
@@ -348,10 +392,11 @@ class _LabelPanel(QWidget):
             painter.setPen(QPen(QColor(c_sep), 1))
             painter.drawLine(0, y + ROW_H, LABEL_W, y + ROW_H)
 
-            # Faixa colorida lateral
+            # Faixa colorida lateral — mais grossa e quase da altura toda da
+            # linha pra ficar mais evidente (antes era fina e sumia um pouco).
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(self._colors.get(did, "#3B82F6")))
-            painter.drawRect(0, y + 5, 4, ROW_H - 10)
+            painter.drawRoundedRect(0, y + 3, 6, ROW_H - 6, 2, 2)
 
             if did is _GENERAL_KEY:
                 label = "Atividades Avulsas"
@@ -387,8 +432,11 @@ class _LabelPanel(QWidget):
             ri = (y - HEADER_H) // ROW_H
             if 0 <= ri < len(self._order):
                 did = self._order[ri]
-                if did is not _GENERAL_KEY and not self._logs.get(did):
-                    self.demand_unpinned.emit(did)
+                if not self._logs.get(did):
+                    if did is _GENERAL_KEY:
+                        self.general_unpinned.emit()
+                    else:
+                        self.demand_unpinned.emit(did)
                     return
         super().mousePressEvent(event)
 
@@ -398,9 +446,11 @@ class _LabelPanel(QWidget):
             ri = (y - HEADER_H) // ROW_H
             if 0 <= ri < len(self._order):
                 did = self._order[ri]
-                if did is not _GENERAL_KEY:
+                if did is _GENERAL_KEY:
+                    self.general_label_clicked.emit()
+                else:
                     self.demand_label_clicked.emit(did)
-                    return
+                return
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -413,8 +463,8 @@ class _LabelPanel(QWidget):
         if 0 <= ri < len(self._order):
             did = self._order[ri]
             if did is _GENERAL_KEY:
-                self.setToolTip("Atividades Avulsas (sem demanda associada)")
-                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.setToolTip("Atividades Avulsas (sem demanda associada)\nClique duas vezes para abrir")
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
             else:
                 demand = self._demands_map.get(did)
                 self.setToolTip(
@@ -512,9 +562,21 @@ class _TimelineCanvas(QWidget):
 
     # ── paint ─────────────────────────────────────────────────────────────────
 
-    def paintEvent(self, _e):
+    def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # Só desenha os dias realmente expostos nesta chamada (o retângulo
+        # "sujo" que o Qt está pedindo pra repintar) em vez de sempre
+        # varrer de 0 até _n_days — com "Este Ano"/"Todo o Período" o
+        # canvas lógico pode ter centenas de dias de largura, e sem esse
+        # corte cada paintEvent (inclusive durante o scroll) desenhava a
+        # grade de hora em hora de TODOS eles, travando visivelmente.
+        # QScrollArea só expõe a fatia visível do widget por vez, então
+        # isso já limita o trabalho a ~1 tela de dias, não ao período todo.
+        clip = event.rect()
+        day_lo = max(0, clip.left() // self._day_w) if self._day_w else 0
+        day_hi = min(self._n_days - 1, clip.right() // self._day_w) if self._day_w else -1
 
         today = date.today()
 
@@ -522,9 +584,14 @@ class _TimelineCanvas(QWidget):
         c_hdr1    = "#1E293B" if self._dark else "#E2E8F0"
         c_hdr2    = "#263347" if self._dark else "#F1F5F9"
         c_hdr_txt = "#F8FAFC" if self._dark else "#1E293B"
-        c_row_alt = "#1A2433" if self._dark else "#F8FAFC"
-        c_line_h  = "#2D3F55" if self._dark else "#E2E8F0"
-        c_line_d  = "#1D2D42" if self._dark else "#94A3B8"
+        # Listrado mais discreto (era um salto de brilho grande demais no
+        # escuro) e grade horária em baixa opacidade — a grade de hora em
+        # hora cheia dava uma cara de "planilha"; só a linha de virada de
+        # dia (c_line_d) continua com um pouco mais de presença, como
+        # referência de navegação.
+        c_row_alt = "#141C2C" if self._dark else "#F8FAFC"
+        c_line_h  = QColor(255, 255, 255, 22) if self._dark else QColor(15, 23, 42, 18)
+        c_line_d  = QColor(255, 255, 255, 50) if self._dark else QColor(15, 23, 42, 45)
         c_muted   = "#64748B" if self._dark else "#64748B"
 
         painter.fillRect(self.rect(), QColor(c_bg))
@@ -536,7 +603,7 @@ class _TimelineCanvas(QWidget):
         # ── Cabeçalho linha 1: Datas ──────────────────────────────────────────
         painter.fillRect(0, 0, self.width(), HDR_DATE, QColor(c_hdr1))
 
-        for i in range(self._n_days):
+        for i in range(day_lo, day_hi + 1):
             day = self._date_from + timedelta(days=i)
             dx  = self._day_x(i)
             dw  = self._day_w
@@ -571,7 +638,7 @@ class _TimelineCanvas(QWidget):
         # cheia), o fillRect da listra das linhas pares (c_row_alt) as apaga.
         grid_lines: list[tuple[int, str]] = []
 
-        for i in range(self._n_days):
+        for i in range(day_lo, day_hi + 1):
             dx = self._day_x(i)
 
             # Linha separadora de dia (mais escura, vai do topo ao cabeçalho)
@@ -644,6 +711,7 @@ class _TimelineCanvas(QWidget):
 
             # Barras de sessão
             color_hex = self._colors.get(did, "#3B82F6")
+            text_col  = _readable_text_color(color_hex)
             if did is _GENERAL_KEY:
                 demand_label = "Atividade Avulsa"
             else:
@@ -654,10 +722,13 @@ class _TimelineCanvas(QWidget):
                 for (bx, by, bw, bh) in self._session_rects(log, y):
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(color_hex))
-                    painter.drawRoundedRect(bx, by, bw, bh, 3, 3)
+                    # Cantos bem mais arredondados (era 3px) — barras "chip"
+                    # em vez de retângulos quase retos, no mesmo espírito
+                    # arredondado de badges/pills usados no resto do app.
+                    painter.drawRoundedRect(bx, by, bw, bh, 8, 8)
 
                     if bw >= 34 and bh >= 12:
-                        painter.setPen(QColor("#FFFFFF"))
+                        painter.setPen(QColor(text_col))
                         painter.setFont(fn_xs)
                         painter.drawText(QRect(bx + 2, by, bw - 4, bh),
                                          Qt.AlignmentFlag.AlignCenter,
@@ -693,7 +764,7 @@ class _TimelineCanvas(QWidget):
                 lbl_col   = QColor("#1D4ED8")
             painter.setPen(QPen(pen_col, 1, Qt.PenStyle.DashLine))
             painter.setBrush(brush_col)
-            painter.drawRoundedRect(x0, self._drag_row_y + 5, gw, ROW_H - 10, 3, 3)
+            painter.drawRoundedRect(x0, self._drag_row_y + 5, gw, ROW_H - 10, 8, 8)
 
             day_x = self._day_x(self._drag_day_idx)
             h0 = self._x2h(x0 - day_x)
@@ -820,20 +891,28 @@ class WorklogGanttWidget(QWidget):
     Clique e arraste sobre uma linha de demanda na timeline para alocar horas
     (emite `log_requested`). Use o "+" no canto do painel de labels para
     fixar uma demanda sem apontamentos ainda (emite `demand_pinned`); o "×"
-    em uma linha vazia remove a fixação (emite `demand_unpinned`).
+    em uma linha vazia remove a fixação (emite `demand_unpinned`). O mesmo
+    "+" também oferece "Atividades Avulsas" como opção fixável (`general_*`
+    no lugar dos `demand_*` correspondentes, já que não tem um id de
+    demanda); duplo clique no nome "Atividades Avulsas" abre a tela de
+    avulsas (`general_label_clicked`).
     """
 
     log_requested        = pyqtSignal(object, object, object)   # demand_id (ou None p/ avulsa), start_dt, end_dt
     demand_pinned        = pyqtSignal(int)                      # demand_id
     demand_unpinned      = pyqtSignal(int)                      # demand_id
     demand_label_clicked = pyqtSignal(int)                      # demand_id — abrir detalhes
+    general_pinned        = pyqtSignal()                        # "Atividades Avulsas" fixada sem apontamento ainda
+    general_unpinned      = pyqtSignal()                        # fixação de Atividades Avulsas removida
+    general_label_clicked = pyqtSignal()                        # clique em "Atividades Avulsas" → abrir tela de avulsas
     log_edit_requested   = pyqtSignal(object)                    # log — clique sobre uma barra existente
 
     def __init__(self, logs, demands_map, date_from: date, date_to: date,
-                 dark: bool = False, zoom: float = 1.0, extra_demand_ids=None, parent=None):
+                 dark: bool = False, zoom: float = 1.0, extra_demand_ids=None,
+                 pin_general: bool = False, parent=None):
         super().__init__(parent)
 
-        order, by_demand = _build_data(logs, extra_demand_ids)
+        order, by_demand = _build_data(logs, extra_demand_ids, pin_general)
         colors = {did: _PALETTE[i % len(_PALETTE)] for i, did in enumerate(order)}
 
         layout = QHBoxLayout(self)
@@ -852,6 +931,9 @@ class WorklogGanttWidget(QWidget):
         lp.demand_picked.connect(self.demand_pinned)
         lp.demand_unpinned.connect(self.demand_unpinned)
         lp.demand_label_clicked.connect(self.demand_label_clicked)
+        lp.general_picked.connect(self.general_pinned)
+        lp.general_unpinned.connect(self.general_unpinned)
+        lp.general_label_clicked.connect(self.general_label_clicked)
         self._lscroll.setWidget(lp)
         layout.addWidget(self._lscroll)
 

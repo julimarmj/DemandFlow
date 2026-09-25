@@ -50,13 +50,16 @@ class Status(str, Enum):
 
     @property
     def color(self):
+        # Tons pastéis (registro 400 da paleta) em vez das cores 600/700
+        # saturadas originais — usados em badges, ícones e cards, ficavam
+        # "fortes" demais visualmente.
         return {
-            "nao_iniciada": "#6B7280",
-            "em_andamento": "#2563EB",
-            "aguardando":   "#D97706",
-            "bloqueada":    "#DC2626",
-            "concluida":    "#059669",
-            "cancelada":    "#9CA3AF",
+            "nao_iniciada": "#9CA3AF",
+            "em_andamento": "#60A5FA",
+            "aguardando":   "#FBBF24",
+            "bloqueada":    "#F87171",
+            "concluida":    "#34D399",
+            "cancelada":    "#B0B7C3",
         }[self.value]
 
 
@@ -76,7 +79,8 @@ class Priority(str, Enum):
 
     @property
     def color(self):
-        return {"baixa": "#6B7280", "media": "#2563EB", "alta": "#D97706", "critica": "#DC2626"}[self.value]
+        # Mesma paleta pastel usada em Status.color.
+        return {"baixa": "#9CA3AF", "media": "#60A5FA", "alta": "#FBBF24", "critica": "#F87171"}[self.value]
 
 
 class CommentType(str, Enum):
